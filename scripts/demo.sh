@@ -19,7 +19,7 @@ case "${1:-replay}" in
         exec "$BIN" $COMMON -openui-stdin
         ;;
     auto)
-        HOME=build/home SDL_VIDEODRIVER=dummy "$BIN" $COMMON \
+        HOME=build/home SDL_VIDEODRIVER=dummy "$BIN" $COMMON -warp 1 1 \
             -openui demo/tactical.openui -openui-auto \
             -openui-shot build/shots \
             -openui-telemetry-out build/shots/telemetry.json

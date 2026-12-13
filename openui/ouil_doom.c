@@ -61,7 +61,6 @@ static char shot_dir[512];
 static int quit_after_tics = -1;
 static int last_event_seen;
 
-static unsigned char frame_idx[320 * 200];
 static unsigned char inset_idx[OUIL_INSET_W * OUIL_INSET_H];
 static unsigned char render_lut[256];
 static unsigned char dark_lut[256];
@@ -566,6 +565,11 @@ static int auto_stage;
 static int auto_quit_tic;
 static int auto_mark_tic;
 
+static int game_in_level(void) {
+    ouil_game_state_t st;
+    return OUIL_GameSample(&st) && st.in_level;
+}
+
 static void auto_script(void) {
     int b;
     if (!auto_mode) return;
@@ -584,8 +588,10 @@ static void auto_script(void) {
      *   05-compass-hud       visor closed after equip + track:
      *                        live waypoint compass over gameplay     */
     switch (auto_stage) {
-        case 0: /* gameplay first, visor still closed */
-            if (tic_count >= 60) {
+        case 0: /* gameplay first, visor still closed: wait until
+                 * actually in a level (demo.sh auto uses -warp 1 1;
+                 * never capture the title screen) */
+            if (tic_count >= 60 && game_in_level()) {
                 queue_capture("01-gameplay", 2);
                 auto_stage = 1;
             }
@@ -597,9 +603,13 @@ static void auto_script(void) {
                 auto_stage = 2;
             }
             break;
-        case 2: /* mid-stream inset visor */
-            if (tic_count >= auto_mark_tic + 40 && replay_data &&
-                replay_pos < replay_len) {
+        case 2: /* mid-stream inset visor: capture only once the
+                 * stream has delivered the root, header line and
+                 * tab buttons (real partial components rendering
+                 * over live 3D), not the bare "waiting" frame */
+            if (replay_data && replay_pos >= 1500 &&
+                replay_pos < replay_len &&
+                ouil_interactive_count(O) >= 3) {
                 queue_capture("02-visor-streaming", 0);
                 auto_stage = 3;
             } else if (!replay_data || replay_pos >= replay_len) {
@@ -825,16 +835,26 @@ void OUIL_Render(unsigned char *vbuf, int w, int h,
     }
 }
 
-/* Called by the framebuffer hook when the overlay is closed during
- * the auto script so the restored-game frame can be captured. */
 /* Called from I_FinishUpdate while closed: on the first frame
- * after closing, clear the whole buffer once. The game repaints its
- * view on the next frames, but border strips it does not redraw
- * every frame would otherwise keep stale overlay pixels. */
+ * after closing, clear the view area once so no stale visor pixels
+ * survive (the game repaints its view on the next frames, but
+ * border strips it does not redraw every frame would otherwise
+ * keep stale overlay pixels).
+ *
+ * Rows y>=168 (the 32px DOOM status bar) are NEVER cleared here:
+ * this runs after D_Display() already drew the status bar, and
+ * the status bar only diff-redraws changed numbers on later
+ * frames, so clearing it would blank its background/face/arms
+ * panel. The inset visor only paints y=10..162, so clearing
+ * y<168 covers every pixel it touched. */
+#define OUIL_STATUS_BAR_Y 168
 void OUIL_PostCloseClear(unsigned char *vbuf, int w, int h) {
+    int rows, y;
     if (!just_closed || !vbuf) return;
     just_closed = 0;
-    memset(vbuf, 0, (size_t)w * (size_t)h);
+    rows = h < OUIL_STATUS_BAR_Y ? h : OUIL_STATUS_BAR_Y;
+    for (y = 0; y < rows; y++)
+        memset(vbuf + (size_t)y * (size_t)w, 0, (size_t)w);
 }
 
 /* Fulfil queued captures from the actual framebuffer after

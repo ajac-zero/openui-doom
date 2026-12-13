@@ -729,6 +729,16 @@ static void test_inset_mouse_compass_render(void) {
     CHECK(saw_green > 0, "compass arrow painted in top strip");
     CHECK(vbuf[180 * 320 + 100] == 7, "compass leaves status bar alone");
 
+    /* PostCloseClear: view cleared once, status bar rows preserved */
+    memset(vbuf, 9, sizeof(vbuf));
+    OUIL_PostCloseClear(vbuf, 320, 200);
+    CHECK(vbuf[50 * 320 + 100] == 0, "close-clear clears the view area");
+    CHECK(vbuf[167 * 320 + 100] == 0, "close-clear clears up to the status bar");
+    CHECK(vbuf[168 * 320 + 100] == 9 && vbuf[180 * 320 + 100] == 9 &&
+          vbuf[199 * 320 + 100] == 9,
+          "close-clear never blanks the DOOM status bar (y>=168)");
+    CHECK(!just_closed, "close-clear runs only once");
+
     stub_tracked_active = 0;
     memset(vbuf, 7, sizeof(vbuf));
     OUIL_PaintCompass(vbuf, 320, 200, test_pal);

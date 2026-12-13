@@ -253,6 +253,11 @@ int OUIL_GameExec(const char *action, const char *arg) {
 }
 
 void OUIL_GameRefreshHUD(void) {
+    /* refresh=true makes ST_Drawer set st_firsttime and run a
+     * full ST_doRefresh (background, face, arms, ammo panel), so
+     * the entire status bar is intact after the visor closes.
+     * (st_firsttime itself is static to st_stuff.c; the refresh
+     * argument is the supported way to force the full refresh.) */
     if (gamestate == GS_LEVEL) ST_Drawer(false, true);
 }
 

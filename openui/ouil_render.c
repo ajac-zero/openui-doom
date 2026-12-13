@@ -308,7 +308,7 @@ static int paint_barchart(rctx_t *c, const ouil_value_t *v, int x, int y,
     }
     if (hp && ouil_value_kind(hp) == V_NUM) {
         plot_h = (int)ouil_value_num(hp);
-        if (plot_h < 24) plot_h = 24;
+        if (plot_h < 16) plot_h = 16;
         if (plot_h > 110) plot_h = 110;
     }
     /* legend: series categories on their own row(s) */
@@ -493,7 +493,7 @@ static int paint_comp(rctx_t *c, const ouil_value_t *v, int x, int y, int w) {
             }
             return maxh;
         }
-        return paint_children(c, ch, x, y, w, 5);
+        return paint_children(c, ch, x, y, w, 3);
     }
     if (strcmp(type, "Card") == 0) {
         const ouil_value_t *title = ouil_value_get(v, "title");
@@ -674,7 +674,7 @@ static int paint_value(rctx_t *c, const ouil_value_t *v, int x, int y, int w) {
     if (!v) return 0;
     k = ouil_value_kind(v);
     if (k == V_COMP) return paint_comp(c, v, x, y, w);
-    if (k == V_ARR) return paint_children(c, v, x, y, w, 5);
+    if (k == V_ARR) return paint_children(c, v, x, y, w, 3);
     if (k == V_STR || k == V_NUM || k == V_BOOL)
         return paint_text(c, x, y, w, ouil_value_tostring(c->o, v), 1,
                           OUIL_P_TEXT);
