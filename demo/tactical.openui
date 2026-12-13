@@ -1,0 +1,58 @@
+// Tactical Visor -- Milestone 2 demo for the OpenUI DOOM port.
+// Bound to live engine telemetry: the adapter pushes $game_* every
+// few tics (OUIL_GameSample) and dispatches @EquipWeapon /
+// @TrackTarget back into the engine (OUIL_GameExec). A successful
+// equip or target pick closes the visor so the player sees the
+// weapon switch and the persistent waypoint compass immediately.
+// Toggle with `~` or F9; arrows + Enter drive every control.
+$tab = "brief"
+$game_hp = 100
+$game_armor = 0
+$game_map = "E1M1"
+$game_weapon = "PISTOL"
+$game_bullets = 50
+$game_shells = 0
+$game_cells = 0
+$game_rockets = 0
+$game_kills = 0
+$game_total_kills = 0
+$game_enemies = 0
+$game_has_shotgun = false
+$game_has_chaingun = false
+$game_nearest_key = ""
+$game_key_dist = 0
+$game_medkit_dist = 0
+$game_exit_dist = 0
+$game_enemy_dist = 0
+$game_tracked = ""
+root = Stack([headLine, tabs, panel])
+headLine = Text("TACTICAL VISOR - " + $game_map + " - " + $game_weapon)
+tabs = Stack([tabBrief, tabLoadout, tabNav], "row")
+tabBrief = Button("BRIEF", @Set($tab, "brief"), "primary")
+tabLoadout = Button("LOADOUT", @Set($tab, "loadout"), "primary")
+tabNav = Button("NAV", @Set($tab, "nav"), "primary")
+panel = $tab == "loadout" ? loadoutPanel : ($tab == "nav" ? navPanel : briefPanel)
+briefPanel = Stack([badge, briefStats, primaryBtn, briefChart])
+badge = $game_hp < 40 ? Tag("CRITICAL", "red") : Tag("COMBAT READY", "green")
+briefStats = Text("HP " + $game_hp + "  ARMOR " + $game_armor + "  KILLS " + $game_kills + "/" + $game_total_kills + "  HOSTILES " + $game_enemies)
+primaryBtn = Button($game_hp < 40 ? "TRACK MEDKIT" : "TRACK EXIT", @TrackTarget($game_hp < 40 ? "medkit" : "exit"), "primary")
+briefChart = BarChart(["HP", "ARMOR", "KILLS", "HOSTILES"], [briefSeries], "grouped", 30)
+briefSeries = Series("Live", [$game_hp, $game_armor, $game_kills, $game_enemies])
+loadoutPanel = Stack([ammoLine, fistBtn, pistolBtn, shotgunBtn, chaingunBtn, ownedLine])
+ammoLine = Text("BULLETS " + $game_bullets + "  SHELLS " + $game_shells + "  CELLS " + $game_cells + "  ROCKETS " + $game_rockets)
+fistBtn = Button("FIST", @EquipWeapon("fist"), "primary")
+pistolBtn = Button("PISTOL", @EquipWeapon("pistol"), "primary")
+shotgunBtn = Button("SHOTGUN", @EquipWeapon("shotgun"), "primary")
+chaingunBtn = Button("CHAINGUN", @EquipWeapon("chaingun"), "primary")
+ownedLine = Text("SHOTGUN " + ($game_has_shotgun ? "OWNED" : "--") + "  CHAINGUN " + ($game_has_chaingun ? "OWNED" : "--"))
+navPanel = Stack([navExit, navKey, navMed, navEnemy, trackExit, trackKey, trackMed, trackEnemy, trackNone, trackedLine])
+navExit = Text($game_exit_dist > 0 ? "EXIT  " + $game_exit_dist + "m" : "EXIT  UNKNOWN")
+navKey = Text($game_nearest_key == "" ? "KEY  NONE IN LEVEL" : $game_nearest_key + "  " + $game_key_dist + "m")
+navMed = Text($game_medkit_dist > 0 ? "MEDKIT  " + $game_medkit_dist + "m" : "MEDKIT  NONE NEARBY")
+navEnemy = Text($game_enemy_dist > 0 ? "HOSTILE  " + $game_enemy_dist + "m" : "HOSTILE  NONE NEARBY")
+trackExit = Button("EXIT", @TrackTarget("exit"), "primary")
+trackKey = Button("KEY", @TrackTarget("key"), "primary")
+trackMed = Button("MEDKIT", @TrackTarget("medkit"), "primary")
+trackEnemy = Button("ENEMY", @TrackTarget("enemy"), "primary")
+trackNone = Button("NONE", @TrackTarget("none"), "primary")
+trackedLine = Text($game_tracked == "" ? "TRACKING: NONE" : "TRACKING: " + $game_tracked)

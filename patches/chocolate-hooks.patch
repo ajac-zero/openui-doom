@@ -14,6 +14,18 @@ index aa9d0a4..41a5582 100644
      i_winmusic.c
      midifallback.c      midifallback.h
      midifile.c          midifile.h
+diff --git a/src/doom/CMakeLists.txt b/src/doom/CMakeLists.txt
+index 6e878a0..f3bb1fc 100644
+--- a/src/doom/CMakeLists.txt
++++ b/src/doom/CMakeLists.txt
+@@ -28,6 +28,7 @@ add_library(doom STATIC
+             hu_stuff.c      hu_stuff.h
+             info.c          info.h
+             m_menu.c        m_menu.h
++            ouil_game.c     ouil_game.h
+             m_random.c      m_random.h
+             p_ceilng.c
+             p_doors.c
 diff --git a/src/i_input.c b/src/i_input.c
 index 091aa6b..8535e51 100644
 --- a/src/i_input.c
@@ -58,7 +70,7 @@ index 091aa6b..8535e51 100644
  {
      text_input_enabled = true;
 diff --git a/src/i_video.c b/src/i_video.c
-index 6ff3b80..1903155 100644
+index 6ff3b80..7890981 100644
 --- a/src/i_video.c
 +++ b/src/i_video.c
 @@ -39,6 +39,7 @@
@@ -140,7 +152,7 @@ index 6ff3b80..1903155 100644
      {
          I_ReadMouse();
      }
-@@ -769,6 +801,20 @@ void I_FinishUpdate (void)
+@@ -769,6 +801,21 @@ void I_FinishUpdate (void)
      // Draw disk icon before blit, if necessary.
      V_DrawDiskIcon();
  
@@ -154,6 +166,7 @@ index 6ff3b80..1903155 100644
 +    {
 +        OUIL_PostCloseClear(I_VideoBuffer, SCREENWIDTH, SCREENHEIGHT);
 +        OUIL_PaintHint(I_VideoBuffer, SCREENWIDTH, SCREENHEIGHT, palette);
++        OUIL_PaintCompass(I_VideoBuffer, SCREENWIDTH, SCREENHEIGHT, palette);
 +    }
 +    // Fulfil queued captures from the composed frame, before present
 +    OUIL_CaptureQueued(I_VideoBuffer, SCREENWIDTH, SCREENHEIGHT, palette);
@@ -161,7 +174,7 @@ index 6ff3b80..1903155 100644
      if (palette_to_set)
      {
          SDL_SetPaletteColors(screenbuffer->format->palette, palette, 0, 256);
-@@ -1506,6 +1552,9 @@ void I_InitGraphics(void)
+@@ -1506,6 +1553,9 @@ void I_InitGraphics(void)
  
      initialized = true;
  

@@ -42,7 +42,7 @@ enum {
     OUIL_P_TEXT,          /* primary text (bone) */
     OUIL_P_DIM,           /* secondary text */
     OUIL_P_FAINT,         /* tertiary text */
-    OUIL_P_PINK,          /* neon accent (Tokyo) */
+    OUIL_P_PINK,          /* warm amber accent (visor theme) */
     OUIL_P_CYAN,
     OUIL_P_GOLD,
     OUIL_P_GREEN,
@@ -157,6 +157,16 @@ const char *ouil_last_event(const ouil_t *o); /* NULL if none */
  * "code: statement: message". Bounded count. */
 int ouil_error_count(const ouil_t *o);
 const char *ouil_error_line(const ouil_t *o, int index);
+
+/* Host state setters: write a live $variable from the host (e.g.
+ * engine telemetry pushed as $game_* every tic). Accepts "$name"
+ * (a bare "name" is also accepted). Only the named entry is
+ * touched; unrelated user-edited $state is preserved, and a
+ * host-set value is not clobbered by the program's declared
+ * default on later renders. */
+void ouil_state_set_number(ouil_t *o, const char *name, double val);
+void ouil_state_set_string(ouil_t *o, const char *name, const char *val);
+void ouil_state_set_bool(ouil_t *o, const char *name, int val);
 
 /* --- state introspection (tests / hosts) ---------------------------- */
 int ouil_state_get_string(const ouil_t *o, const char *name,

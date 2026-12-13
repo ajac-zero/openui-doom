@@ -3,8 +3,10 @@
  *
  * Paints palette indices (ouil.h) into a caller-owned framebuffer.
  * Original terminal visuals: thin borders, chunky 8x8 bitmap text
- * (public-domain font8x8_basic, see font8x8_basic.h), neon-on-ink
- * Tokyo-night theme. The DOOM host maps indices to the nearest
+ * (public-domain font8x8_basic, see font8x8_basic.h), industrial
+ * tactical theme (gunmetal/slate, warm amber, crimson, phosphor
+ * green, bone text) chosen to quantize cleanly onto the DOOM
+ * PLAYPAL. The DOOM host maps indices to the nearest
  * PLAYPAL colour before presentation; nothing here knows about SDL
  * or the engine.
  */
@@ -22,29 +24,29 @@
 /* palette                                                             */
 
 static const unsigned char theme_rgb[OUIL_P_COUNT][3] = {
-    { 13,  15,  20},  /* BG */
-    { 23,  27,  34},  /* PANEL */
-    { 31,  37,  48},  /* PANEL2 */
-    { 57,  65,  79},  /* BORDER */
-    { 236, 229, 211}, /* TEXT */
-    { 167, 159, 141}, /* DIM */
-    { 107, 114, 128}, /* FAINT */
-    { 255,  93, 143}, /* PINK */
-    { 55, 200, 217},  /* CYAN */
-    { 232, 182,  76}, /* GOLD */
-    { 143, 206,  98}, /* GREEN */
-    { 229,  72,  77}, /* RED */
-    { 91, 141, 239}, /* BLUE */
-    {255, 255, 255},  /* WHITE */
-    {  0,   0,   0},  /* BLACK */
-    { 35,  43,  54},  /* BUTTON */
-    { 64,  35,  51},  /* BUTTON_HOT */
-    {255,  93, 143},  /* BAR1 */
-    { 55, 200, 217},  /* BAR2 */
-    {232, 182,  76},  /* BAR3 */
-    {143, 206,  98},  /* BAR4 */
-    { 38,  45,  56},  /* TRACK */
-    { 42,  33,  24}   /* BADGE */
+    { 18,  21,  23},  /* BG: gunmetal ink */
+    { 29,  34,  38},  /* PANEL: slate */
+    { 40,  47,  53},  /* PANEL2: raised steel */
+    { 98, 108, 116},  /* BORDER: steel hairline */
+    { 232, 224, 203}, /* TEXT: bone */
+    { 168, 164, 146}, /* DIM: worn bone */
+    { 110, 117, 124}, /* FAINT: cold grey */
+    { 255, 170,  60}, /* PINK slot: warm amber accent */
+    { 92, 214, 124},  /* CYAN slot: phosphor green readout */
+    { 255, 198,  84}, /* GOLD: bright amber */
+    { 84, 196, 108},  /* GREEN: phosphor */
+    { 216,  44,  44}, /* RED: crimson alert */
+    { 96, 128, 172},  /* BLUE: steel blue */
+    {255, 250, 238},  /* WHITE: bone white */
+    {  6,   6,   7},  /* BLACK: near-black bevel */
+    { 46,  54,  60},  /* BUTTON: slate face */
+    { 96,  60,  20},  /* BUTTON_HOT: amber-lit face */
+    {255, 170,  60},  /* BAR1: amber */
+    { 92, 214, 124},  /* BAR2: phosphor */
+    { 96, 128, 172},  /* BAR3: steel blue */
+    {216,  64,  52},  /* BAR4: crimson */
+    { 34,  39,  43},  /* TRACK: dark trough */
+    { 44,  36,  22}   /* BADGE: tarnished brass */
 };
 
 void ouil_palette_rgb(int index, unsigned char *r, unsigned char *g,

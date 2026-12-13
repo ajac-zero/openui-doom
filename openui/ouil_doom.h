@@ -48,4 +48,17 @@ void OUIL_CaptureQueued(unsigned char *vbuf, int w, int h,
 void OUIL_PaintHint(unsigned char *vbuf, int w, int h,
                     const void *palette_rgba);
 
+/* Paint the persistent waypoint compass strip (top-center) while
+ * the visor is closed and a tracked target is found. */
+void OUIL_PaintCompass(unsigned char *vbuf, int w, int h,
+                       const void *palette_rgba);
+
+/* Visor inset geometry inside the 320x200 framebuffer: the visor
+ * occupies (16,10,288,152); the 32px status bar (y=168..199)
+ * stays fully visible underneath. */
+#define OUIL_INSET_X 16
+#define OUIL_INSET_Y 10
+#define OUIL_INSET_W 288
+#define OUIL_INSET_H 152
+
 #endif

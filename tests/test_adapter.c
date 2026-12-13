@@ -24,6 +24,8 @@
 #include "SDL.h"
 
 #include "ouil_doom.h"
+#include "ouil_game.h"
+#include "ouil_internal.h"
 
 /* --- stubs for the engine boundary --------------------------------- */
 
@@ -56,6 +58,67 @@ void OUIL_ReleaseGameKey(int scancode) {
     if (scancode >= 0 && scancode < 512) release_key_count[scancode]++;
 }
 void OUIL_ReleaseGameMouse(void) { release_mouse_calls++; }
+
+/* --- stub OUIL_Game* bridge (ouil_game.h) -------------------------- */
+
+static ouil_game_state_t stub_state;
+static int stub_exec_ret = 1;
+static int stub_exec_calls;
+static char stub_exec_action[64];
+static char stub_exec_arg[64];
+static int stub_refresh_count;
+static int stub_tracked_active;
+static char stub_tracked_label[24];
+static int stub_tracked_dist;
+static int stub_tracked_bearing;
+
+int OUIL_GameSample(ouil_game_state_t *out) {
+    if (!out) return 0;
+    *out = stub_state;
+    return stub_state.in_level;
+}
+
+int OUIL_GameExec(const char *action, const char *arg) {
+    stub_exec_calls++;
+    snprintf(stub_exec_action, sizeof(stub_exec_action), "%s",
+             action ? action : "");
+    snprintf(stub_exec_arg, sizeof(stub_exec_arg), "%s", arg ? arg : "");
+    if (action && strcmp(action, "CloseVisor") == 0) return 2;
+    return stub_exec_ret;
+}
+
+void OUIL_GameRefreshHUD(void) { stub_refresh_count++; }
+
+int OUIL_GameGetTracked(char *label_buf, size_t cap,
+                        int *dist_out, int *bearing_deg_out) {
+    if (!stub_tracked_active) return 0;
+    if (label_buf && cap)
+        snprintf(label_buf, cap, "%s", stub_tracked_label);
+    if (dist_out) *dist_out = stub_tracked_dist;
+    if (bearing_deg_out) *bearing_deg_out = stub_tracked_bearing;
+    return 1;
+}
+
+const char *OUIL_GameCompassArrow(int bearing_deg) {
+    if (bearing_deg <= -60) return "<<<";
+    if (bearing_deg < -15) return "<";
+    if (bearing_deg <= 15) return "^";
+    if (bearing_deg <= 60) return ">";
+    return ">>>";
+}
+
+static void reset_stub_game(void) {
+    memset(&stub_state, 0, sizeof(stub_state));
+    stub_exec_ret = 1;
+    stub_exec_calls = 0;
+    stub_exec_action[0] = 0;
+    stub_exec_arg[0] = 0;
+    stub_refresh_count = 0;
+    stub_tracked_active = 0;
+    stub_tracked_label[0] = 0;
+    stub_tracked_dist = 0;
+    stub_tracked_bearing = 0;
+}
 
 /* the adapter translation unit under test */
 #include "ouil_doom.c"
@@ -219,6 +282,9 @@ static void reset_adapter_state(void) {
     just_closed = 0;
     auto_stage = 0;
     tic_count = 0;
+    last_event_seen = 0;
+    draining_events = 0;
+    reset_stub_game();
 }
 
 static void init_replay(void) {
@@ -434,6 +500,244 @@ static void test_live_not_gated(void) {
     fclose(tmp);
 }
 
+/* --- part 3: $game_* sync, action dispatch, inset, compass -------- */
+
+static const char *GAME_PROG =
+    "$game_hp = 100\n"
+    "$game_armor = 0\n"
+    "$game_map = \"E1M1\"\n"
+    "$game_weapon = \"PISTOL\"\n"
+    "$game_bullets = 50\n"
+    "$game_shells = 0\n"
+    "$game_kills = 0\n"
+    "$game_total_kills = 0\n"
+    "$game_enemies = 0\n"
+    "$game_has_shotgun = false\n"
+    "$game_has_chaingun = false\n"
+    "$game_nearest_key = \"\"\n"
+    "$game_key_dist = 0\n"
+    "$game_medkit_dist = 0\n"
+    "$game_exit_dist = 0\n"
+    "$game_tracked = \"\"\n"
+    "root = Stack([badge, stats, equipBtn, trackBtn, closeBtn])\n"
+    "badge = $game_hp < 40 ? Tag(\"CRITICAL\", \"red\") : Tag(\"COMBAT READY\", \"green\")\n"
+    "stats = Text(\"HP \" + $game_hp + \" \" + $game_map)\n"
+    "equipBtn = Button(\"P9\", @EquipWeapon(\"shotgun\"))\n"
+    "trackBtn = Button(\"TRK\", @TrackTarget(\"exit\"))\n"
+    "closeBtn = Button(\"CLS\", @CloseVisor())\n";
+
+static int find_btn(const char *label) {
+    int i;
+    for (i = 0; i < ouil_interactive_count(O); i++)
+        if (strcmp(ouil_interactive_label(O, i), label) == 0) return i;
+    return -1;
+}
+
+static void test_game_sync_and_dispatch(void) {
+    double v = 0;
+    char sbuf[64];
+    char tree[8192];
+    int b;
+
+    reset_adapter_state();
+    stub_live = 0; stub_replay = 0; stub_shot = 0;
+    myargv[0] = (char *)"test_adapter";
+    memset(&stub_state, 0, sizeof(stub_state));
+    stub_state.in_level = 1;
+    stub_state.doom1 = 1;
+    stub_state.episode = 1;
+    stub_state.map = 2;
+    stub_state.health = 35;
+    stub_state.armor = 50;
+    stub_state.ready_weapon = 1;
+    stub_state.weapons_owned = (1 << 0) | (1 << 1) | (1 << 2);
+    stub_state.ammo[0] = 50;
+    stub_state.ammo[1] = 8;
+    stub_state.kills = 3;
+    stub_state.total_kills = 12;
+    stub_state.enemies_alive = 4;
+    stub_state.nearest_key.found = 1;
+    snprintf(stub_state.nearest_key.label, 24, "BLUE KEY");
+    stub_state.nearest_key.dist = 20;
+    stub_state.exit_target.found = 1;
+    stub_state.exit_target.dist = 48;
+    stub_tracked_active = 1;
+    snprintf(stub_tracked_label, sizeof(stub_tracked_label), "EXIT");
+    stub_tracked_dist = 48;
+    stub_tracked_bearing = 80;
+
+    OUIL_Init();
+    last_event_seen = 0;
+    ouil_feed(O, GAME_PROG, strlen(GAME_PROG));
+    ouil_end_stream(O);
+
+    CHECK(kd(GRAVE) == 1 && OUIL_IsOpen(), "visor opens for game test");
+    CHECK(ku(GRAVE) == 1, "grave up consumed");
+    pump_n(3); /* sync runs every 3 tics */
+    OUIL_Render(vbuf, 320, 200, test_pal);
+
+    CHECK(ouil_state_get_number(O, "$game_hp", &v) && v == 35,
+          "$game_hp synced from engine sample");
+    CHECK(ouil_state_get_number(O, "$game_armor", &v) && v == 50,
+          "$game_armor synced");
+    CHECK(ouil_state_get_number(O, "$game_bullets", &v) && v == 50,
+          "$game_bullets synced");
+    CHECK(ouil_state_get_number(O, "$game_shells", &v) && v == 8,
+          "$game_shells synced");
+    CHECK(ouil_state_get_number(O, "$game_kills", &v) && v == 3,
+          "$game_kills synced");
+    CHECK(ouil_state_get_number(O, "$game_total_kills", &v) && v == 12,
+          "$game_total_kills synced");
+    CHECK(ouil_state_get_number(O, "$game_enemies", &v) && v == 4,
+          "$game_enemies synced");
+    ouil_state_get_string(O, "$game_map", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "E1M2") == 0, "$game_map formatted E#M#");
+    ouil_state_get_string(O, "$game_weapon", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "PISTOL") == 0, "$game_weapon name synced");
+    ouil_state_get_string(O, "$game_has_shotgun", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "true") == 0, "$game_has_shotgun synced true");
+    ouil_state_get_string(O, "$game_has_chaingun", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "false") == 0, "$game_has_chaingun synced false");
+    ouil_state_get_string(O, "$game_nearest_key", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "BLUE KEY") == 0, "$game_nearest_key synced");
+    CHECK(ouil_state_get_number(O, "$game_key_dist", &v) && v == 20,
+          "$game_key_dist synced");
+    CHECK(ouil_state_get_number(O, "$game_exit_dist", &v) && v == 48,
+          "$game_exit_dist synced");
+    ouil_state_get_string(O, "$game_tracked", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "EXIT") == 0, "$game_tracked synced from GetTracked");
+
+    ouil_dump_tree(O, tree, sizeof(tree));
+    CHECK(strstr(tree, "CRITICAL") != NULL,
+          "reactive render: HP<40 shows CRITICAL badge from live $game_hp");
+
+    /* EquipWeapon success dispatches and closes the visor */
+    stub_exec_ret = 1;
+    OUIL_Render(vbuf, 320, 200, test_pal); /* dump_tree cleared registry */
+    b = find_btn("P9");
+    CHECK(b >= 0, "equip button registered");
+    if (b >= 0) ouil_activate(O, b);
+    log_new_events();
+    CHECK(stub_exec_calls == 1 &&
+          strcmp(stub_exec_action, "EquipWeapon") == 0 &&
+          strcmp(stub_exec_arg, "shotgun") == 0,
+          "@EquipWeapon dispatched to OUIL_GameExec");
+    CHECK(!OUIL_IsOpen(), "successful equip closes the visor");
+    CHECK(stub_refresh_count >= 1, "HUD refreshed on visor close");
+
+    /* TrackTarget(non-none) dispatches and closes */
+    CHECK(kd(GRAVE) == 1 && OUIL_IsOpen(), "reopen for track test");
+    CHECK(ku(GRAVE) == 1, "grave up consumed");
+    OUIL_Render(vbuf, 320, 200, test_pal);
+    b = find_btn("TRK");
+    CHECK(b >= 0, "track button registered");
+    if (b >= 0) ouil_activate(O, b);
+    log_new_events();
+    CHECK(strcmp(stub_exec_action, "TrackTarget") == 0 &&
+          strcmp(stub_exec_arg, "exit") == 0,
+          "@TrackTarget dispatched to OUIL_GameExec");
+    CHECK(!OUIL_IsOpen(), "tracking a target closes the visor");
+
+    /* failed equip (ret 0) leaves the visor open */
+    CHECK(kd(GRAVE) == 1 && OUIL_IsOpen(), "reopen for failed equip");
+    CHECK(ku(GRAVE) == 1, "grave up consumed");
+    OUIL_Render(vbuf, 320, 200, test_pal);
+    stub_exec_ret = 0;
+    b = find_btn("P9");
+    if (b >= 0) ouil_activate(O, b);
+    log_new_events();
+    CHECK(OUIL_IsOpen(), "failed equip keeps visor open");
+    stub_exec_ret = 1;
+
+    /* CloseVisor sentinel closes */
+    b = find_btn("CLS");
+    if (b >= 0) ouil_activate(O, b);
+    log_new_events();
+    CHECK(!OUIL_IsOpen(), "@CloseVisor closes the visor");
+}
+
+static void test_inset_mouse_compass_render(void) {
+    static const char *prog =
+        "$x = 0\n"
+        "root = Stack([hitBtn])\n"
+        "hitBtn = Button(\"HITME\", @Set($x, $x + 1))\n";
+    double v = 0;
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0, i, same_status, saw_green;
+
+    reset_adapter_state();
+    stub_live = 0; stub_replay = 0; stub_shot = 0;
+    myargv[0] = (char *)"test_adapter";
+    OUIL_Init();
+    last_event_seen = 0;
+    ouil_feed(O, prog, strlen(prog));
+    ouil_end_stream(O);
+    CHECK(kd(GRAVE) == 1 && OUIL_IsOpen(), "open for inset test");
+    CHECK(ku(GRAVE) == 1, "grave up consumed");
+
+    /* inset render: status bar untouched, inset interior painted */
+    memset(vbuf, 9, sizeof(vbuf));
+    OUIL_Render(vbuf, 320, 200, test_pal);
+    same_status = 0;
+    for (i = 0; i < 320; i++)
+        if (vbuf[180 * 320 + i] == 9) same_status++;
+    CHECK(same_status == 320, "status bar rows untouched by inset visor");
+    CHECK(vbuf[(OUIL_INSET_Y + 30) * 320 + (OUIL_INSET_X + 30)] != 9,
+          "inset interior painted over the 3D margin");
+    ensure_lut(test_pal);
+    CHECK(vbuf[OUIL_INSET_Y * 320 + OUIL_INSET_X] ==
+          render_lut[OUIL_P_GOLD],
+          "visor corner bracket painted at inset corner");
+
+    /* mouse: window coords map into the inset rect */
+    CHECK(ouil_focus_rect(O, &x0, &y0, &x1, &y1), "button rect available");
+    CHECK(OUIL_HandleMouseButton(LEFTB, 1, OUIL_INSET_X + (x0 + x1) / 2,
+                                 OUIL_INSET_Y + (y0 + y1) / 2, 320, 200) == 1,
+          "inset click consumed");
+    CHECK(bu(0 + LEFTB) == 1, "button release swallowed");
+    ouil_state_get_number(O, "$x", &v);
+    CHECK(v == 1, "inset-mapped mouse click activated the button");
+
+    /* click outside the inset does not activate */
+    CHECK(OUIL_HandleMouseButton(LEFTB, 1, 2, 190, 320, 200) == 1,
+          "outside-inset click still consumed while open");
+    CHECK(OUIL_HandleMouseButton(LEFTB, 0, 2, 190, 320, 200) == 1,
+          "outside release consumed");
+    ouil_state_get_number(O, "$x", &v);
+    CHECK(v == 1, "click outside inset does not hit visor buttons");
+
+    /* compass arrow bands */
+    CHECK(strcmp(OUIL_GameCompassArrow(-180), "<<<") == 0, "arrow far left");
+    CHECK(strcmp(OUIL_GameCompassArrow(-90), "<<<") == 0, "arrow left band");
+    CHECK(strcmp(OUIL_GameCompassArrow(-30), "<") == 0, "arrow left");
+    CHECK(strcmp(OUIL_GameCompassArrow(0), "^") == 0, "arrow ahead");
+    CHECK(strcmp(OUIL_GameCompassArrow(15), "^") == 0, "arrow ahead edge");
+    CHECK(strcmp(OUIL_GameCompassArrow(45), ">") == 0, "arrow right");
+    CHECK(strcmp(OUIL_GameCompassArrow(90), ">>>") == 0, "arrow far right");
+    CHECK(strcmp(OUIL_GameCompassArrow(180), ">>>") == 0, "arrow behind right");
+
+    /* compass strip paint (visor closed, tracked target active) */
+    CHECK(kd(GRAVE) == 1 && !OUIL_IsOpen(), "close visor for compass");
+    stub_tracked_active = 1;
+    snprintf(stub_tracked_label, sizeof(stub_tracked_label), "EXIT");
+    stub_tracked_dist = 48;
+    stub_tracked_bearing = 90;
+    memset(vbuf, 7, sizeof(vbuf));
+    OUIL_PaintCompass(vbuf, 320, 200, test_pal);
+    saw_green = 0;
+    for (i = 0; i < 320 * 14; i++)
+        if (vbuf[i] == render_lut[OUIL_P_GREEN]) saw_green++;
+    CHECK(saw_green > 0, "compass arrow painted in top strip");
+    CHECK(vbuf[180 * 320 + 100] == 7, "compass leaves status bar alone");
+
+    stub_tracked_active = 0;
+    memset(vbuf, 7, sizeof(vbuf));
+    OUIL_PaintCompass(vbuf, 320, 200, test_pal);
+    saw_green = 0;
+    for (i = 0; i < 320 * 14; i++)
+        if (vbuf[i] == render_lut[OUIL_P_GREEN]) saw_green++;
+    CHECK(saw_green == 0, "no compass when no target tracked");
+}
+
 int main(void) {
     myargv[0] = (char *)"test_adapter";
     OUIL_Init();
@@ -446,6 +750,8 @@ int main(void) {
     test_delayed_open_and_pause();
     test_presented_frame_captures();
     test_live_not_gated();
+    test_game_sync_and_dispatch();
+    test_inset_mouse_compass_render();
     printf("adapter checks=%d failures=%d\n", checks, failures);
     return failures > 200 ? 200 : failures;
 }

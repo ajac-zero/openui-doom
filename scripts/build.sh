@@ -11,10 +11,16 @@ SRC=build/chocolate-doom
 # clean any previous OpenUI application, then re-apply from scratch
 git -C "$SRC" reset --hard HEAD >/dev/null
 rm -rf "$SRC/src/openui"
+rm -f "$SRC/src/doom/ouil_game.c" "$SRC/src/doom/ouil_game.h"
 mkdir -p "$SRC/src/openui"
 cp openui/ouil.c openui/ouil.h openui/ouil_internal.h openui/ouil_render.c \
-   openui/ouil_doom.c openui/ouil_doom.h openui/font8x8_basic.h \
+   openui/ouil_doom.c openui/ouil_doom.h openui/ouil_game.h \
+   openui/font8x8_basic.h \
    "$SRC/src/openui/"
+# Milestone 2 engine bridge: compiled inside the `doom` library
+# (src/doom/CMakeLists.txt gains it via the hooks patch) with
+# direct access to the engine headers/globals.
+cp openui/ouil_game.c openui/ouil_game.h "$SRC/src/doom/"
 git -C "$SRC" apply "$(pwd)/patches/chocolate-hooks.patch"
 
 cmake -S "$SRC" -B build/choco-openui -DCMAKE_BUILD_TYPE=Release \
