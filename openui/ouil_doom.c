@@ -52,6 +52,47 @@ static unsigned char render_lut[256];
 static unsigned char last_palette[256 * 4];
 static int lut_valid;
 
+/* --- SDL-boundary input ownership -----------------------------------
+ * The game, the overlay, and nobody must disagree about who holds a
+ * key. Per scancode:
+ *   KS_GAME       keydown was delivered to the game; its keyup is owed
+ *   KS_SUPPRESSED swallow everything (repeats + final release) until
+ *                 the physical release, then back to KS_FREE
+ * KS_SUPPRESSED covers both keys the overlay pressed and game keys
+ * that were released exactly once (synthetic ev_keyup through the
+ * normal engine queue) when the overlay opened or focus was lost.
+ * Toggle keys (grave/F9) have their own held flags so key repeat
+ * cannot re-toggle, and they never reach the game. */
+enum { KS_FREE = 0, KS_GAME = 1, KS_SUPPRESSED = 2 };
+#define OUIL_NUM_SCANCODES 512
+#define OUIL_MAX_BUTTONS 8
+static unsigned char key_state[OUIL_NUM_SCANCODES];
+static unsigned char btn_state[OUIL_MAX_BUTTONS];
+static unsigned char toggle_held[2]; /* 0 grave, 1 f9 */
+static int just_closed;
+
+/* Engine-side release helpers (i_input.c, via the hooks patch):
+ * synthesize one ev_keyup / mouse release through D_PostEvent. */
+extern void OUIL_ReleaseGameKey(int scancode);
+extern void OUIL_ReleaseGameMouse(void);
+
+static void release_game_owned(void) {
+    int i, any_btn = 0;
+    for (i = 0; i < OUIL_NUM_SCANCODES; i++) {
+        if (key_state[i] == KS_GAME) {
+            OUIL_ReleaseGameKey(i);
+            key_state[i] = KS_SUPPRESSED;
+        }
+    }
+    for (i = 0; i < OUIL_MAX_BUTTONS; i++) {
+        if (btn_state[i] == KS_GAME) {
+            btn_state[i] = KS_SUPPRESSED;
+            any_btn = 1;
+        }
+    }
+    if (any_btn) OUIL_ReleaseGameMouse();
+}
+
 static void log_new_events(void) {
     int n = ouil_event_count(O);
     while (last_event_seen < n) {
@@ -73,6 +114,8 @@ static const char *param_str(const char *name) {
     if (p > 0 && p + 1 < myargc) return myargv[p + 1];
     return NULL;
 }
+
+static void set_open(int on);
 
 void OUIL_Init(void) {
     int p;
@@ -123,7 +166,7 @@ void OUIL_Init(void) {
     else ouil_set_mode(O, "LIVE");
 
     if (auto_mode) {
-        open_flag = 1;
+        set_open(1);
         if (replay_mode) replay_rate = 12;
     }
     fprintf(stderr, "[openui] ready (toggle `~` or F9)%s%s\n",
@@ -133,65 +176,102 @@ void OUIL_Init(void) {
 
 int OUIL_IsOpen(void) { return open_flag; }
 
-static int just_closed;
-
 static void set_open(int on) {
     if (on == open_flag) return;
+    if (on) release_game_owned(); /* unstick game-held keys/buttons once */
     open_flag = on;
     if (!on) just_closed = 1;
     fprintf(stderr, "[openui] %s\n", on ? "overlay open" : "overlay closed, game input restored");
     if (!on) log_new_events();
 }
 
+void OUIL_HandleFocusLost(void) {
+    /* SDL may never deliver the pending keyups after focus loss:
+     * release game-held input once now; suppressed keys swallow any
+     * late repeats/releases when focus returns. */
+    release_game_owned();
+}
+
 int OUIL_HandleKey(int scancode, int down, int typed_char) {
     if (!O) return 0;
-    if ((scancode == SDL_SCANCODE_GRAVE || scancode == SDL_SCANCODE_F9)) {
-        if (down) set_open(!open_flag);
+    if (scancode < 0 || scancode >= OUIL_NUM_SCANCODES)
+        return open_flag ? 1 : 0;
+    if (scancode == SDL_SCANCODE_GRAVE || scancode == SDL_SCANCODE_F9) {
+        int ti = (scancode == SDL_SCANCODE_F9) ? 1 : 0;
+        if (down) {
+            if (!toggle_held[ti]) { /* first edge only: ignore repeats */
+                toggle_held[ti] = 1;
+                set_open(!open_flag);
+            }
+        } else {
+            toggle_held[ti] = 0;
+        }
         return 1;
     }
-    if (!open_flag) return 0;
-    if (!down) return 1; /* consume releases too: game never saw the press */
-    switch (scancode) {
-        case SDL_SCANCODE_UP: ouil_key(O, OUIL_KEY_UP, 0); break;
-        case SDL_SCANCODE_DOWN: ouil_key(O, OUIL_KEY_DOWN, 0); break;
-        case SDL_SCANCODE_LEFT: ouil_key(O, OUIL_KEY_LEFT, 0); break;
-        case SDL_SCANCODE_RIGHT: ouil_key(O, OUIL_KEY_RIGHT, 0); break;
-        case SDL_SCANCODE_RETURN:
-        case SDL_SCANCODE_KP_ENTER:
-            ouil_key(O, OUIL_KEY_ENTER, 0);
-            break;
-        case SDL_SCANCODE_ESCAPE:
-            set_open(0);
-            break;
-        case SDL_SCANCODE_BACKSPACE: ouil_key(O, OUIL_KEY_BACKSPACE, 0); break;
-        case SDL_SCANCODE_PAGEUP: ouil_key(O, OUIL_KEY_PGUP, 0); break;
-        case SDL_SCANCODE_PAGEDOWN: ouil_key(O, OUIL_KEY_PGDN, 0); break;
-        case SDL_SCANCODE_HOME: ouil_key(O, OUIL_KEY_HOME, 0); break;
-        case SDL_SCANCODE_END: ouil_key(O, OUIL_KEY_END, 0); break;
-        default:
-            if (typed_char >= 32 && typed_char < 127)
-                ouil_key(O, OUIL_KEY_CHAR, typed_char);
-            break;
+    if (key_state[scancode] == KS_SUPPRESSED) {
+        if (!down) key_state[scancode] = KS_FREE;
+        return 1; /* swallow repeats and the physical release */
     }
-    log_new_events();
-    return 1;
+    if (open_flag) {
+        if (!down) return 1; /* stray release: game never saw the press */
+        key_state[scancode] = KS_SUPPRESSED; /* overlay owns it now */
+        switch (scancode) {
+            case SDL_SCANCODE_UP: ouil_key(O, OUIL_KEY_UP, 0); break;
+            case SDL_SCANCODE_DOWN: ouil_key(O, OUIL_KEY_DOWN, 0); break;
+            case SDL_SCANCODE_LEFT: ouil_key(O, OUIL_KEY_LEFT, 0); break;
+            case SDL_SCANCODE_RIGHT: ouil_key(O, OUIL_KEY_RIGHT, 0); break;
+            case SDL_SCANCODE_RETURN:
+            case SDL_SCANCODE_KP_ENTER:
+                ouil_key(O, OUIL_KEY_ENTER, 0);
+                break;
+            case SDL_SCANCODE_ESCAPE:
+                set_open(0);
+                break;
+            case SDL_SCANCODE_BACKSPACE: ouil_key(O, OUIL_KEY_BACKSPACE, 0); break;
+            case SDL_SCANCODE_PAGEUP: ouil_key(O, OUIL_KEY_PGUP, 0); break;
+            case SDL_SCANCODE_PAGEDOWN: ouil_key(O, OUIL_KEY_PGDN, 0); break;
+            case SDL_SCANCODE_HOME: ouil_key(O, OUIL_KEY_HOME, 0); break;
+            case SDL_SCANCODE_END: ouil_key(O, OUIL_KEY_END, 0); break;
+            default:
+                if (typed_char >= 32 && typed_char < 127)
+                    ouil_key(O, OUIL_KEY_CHAR, typed_char);
+                break;
+        }
+        log_new_events();
+        return 1;
+    }
+    /* closed: the game owns this key from its first press */
+    key_state[scancode] = down ? KS_GAME : KS_FREE;
+    return 0;
 }
 
 int OUIL_HandleMouseButton(int button, int down, int mx, int my,
                            int win_w, int win_h) {
     int fx, fy, hit;
-    if (!O || !open_flag) return 0;
-    if (button != SDL_BUTTON_LEFT) return 1;
-    if (!down) return 1;
-    if (win_w <= 0 || win_h <= 0) return 1;
-    fx = mx * 320 / win_w;
-    fy = my * 200 / win_h;
-    hit = ouil_hit(O, fx, fy);
-    if (hit >= 0) {
-        ouil_activate(O, hit);
-        log_new_events();
+    if (!O) return 0;
+    if (button < 0 || button >= OUIL_MAX_BUTTONS)
+        return open_flag ? 1 : 0;
+    if (btn_state[button] == KS_SUPPRESSED) {
+        if (!down) btn_state[button] = KS_FREE;
+        return 1; /* swallow repeats and the physical release */
     }
-    return 1;
+    if (open_flag) {
+        if (!down) return 1; /* stray release: game never saw the press */
+        btn_state[button] = KS_SUPPRESSED; /* overlay owns it now */
+        if (button == SDL_BUTTON_LEFT && win_w > 0 && win_h > 0) {
+            fx = mx * 320 / win_w;
+            fy = my * 200 / win_h;
+            hit = ouil_hit(O, fx, fy);
+            if (hit >= 0) {
+                ouil_activate(O, hit);
+                log_new_events();
+            }
+        }
+        return 1;
+    }
+    /* closed: the game owns this button */
+    btn_state[button] = down ? KS_GAME : KS_FREE;
+    return 0;
 }
 
 int OUIL_HandleWheel(int y) {

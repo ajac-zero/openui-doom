@@ -14,8 +14,51 @@ index aa9d0a4..41a5582 100644
      i_winmusic.c
      midifallback.c      midifallback.h
      midifile.c          midifile.h
+diff --git a/src/i_input.c b/src/i_input.c
+index 091aa6b..8535e51 100644
+--- a/src/i_input.c
++++ b/src/i_input.c
+@@ -285,6 +285,38 @@ void I_HandleKeyboardEvent(SDL_Event *sdlevent)
+     }
+ }
+ 
++// OpenUI overlay handoff: post a single release through the normal
++// engine event queue for input the game still believes is held.
++// Called by the overlay adapter when it opens or loses focus.
++void OUIL_ReleaseGameKey(int scancode)
++{
++    SDL_Keysym keysym;
++    event_t event;
++
++    memset(&keysym, 0, sizeof(keysym));
++    keysym.scancode = (SDL_Scancode)scancode;
++    event.type = ev_keyup;
++    event.data1 = TranslateKey(&keysym);
++    event.data2 = 0;
++    event.data3 = 0;
++    if (event.data1 != 0)
++    {
++        D_PostEvent(&event);
++    }
++}
++
++void OUIL_ReleaseGameMouse(void)
++{
++    event_t event;
++
++    mouse_button_state = 0;
++    event.type = ev_mouse;
++    event.data1 = 0;
++    event.data2 = 0;
++    event.data3 = 0;
++    D_PostEvent(&event);
++}
++
+ void I_StartTextInput(int x1, int y1, int x2, int y2)
+ {
+     text_input_enabled = true;
 diff --git a/src/i_video.c b/src/i_video.c
-index 6ff3b80..c525fea 100644
+index 6ff3b80..65a34bb 100644
 --- a/src/i_video.c
 +++ b/src/i_video.c
 @@ -39,6 +39,7 @@
@@ -26,7 +69,15 @@ index 6ff3b80..c525fea 100644
  #include "m_argv.h"
  #include "m_config.h"
  #include "m_misc.h"
-@@ -431,6 +432,11 @@ void I_GetEvent(void)
+@@ -362,6 +363,7 @@ static void HandleWindowEvent(SDL_WindowEvent *event)
+ 
+         case SDL_WINDOWEVENT_FOCUS_LOST:
+             window_focused = false;
++            OUIL_HandleFocusLost();
+             break;
+ 
+         // We want to save the user's preferred monitor to use for running the
+@@ -431,6 +433,11 @@ void I_GetEvent(void)
          switch (sdlevent.type)
          {
              case SDL_KEYDOWN:
@@ -38,7 +89,7 @@ index 6ff3b80..c525fea 100644
                  if (ToggleFullScreenKeyShortcut(&sdlevent.key.keysym))
                  {
                      I_ToggleFullScreen();
-@@ -439,13 +445,35 @@ void I_GetEvent(void)
+@@ -439,13 +446,36 @@ void I_GetEvent(void)
                  // deliberate fall-though
  
              case SDL_KEYUP:
@@ -51,17 +102,18 @@ index 6ff3b80..c525fea 100644
  
              case SDL_MOUSEBUTTONDOWN:
              case SDL_MOUSEBUTTONUP:
-+                if (OUIL_IsOpen())
 +                {
 +                    int winw = 0, winh = 0;
++                    int consumed;
 +                    SDL_GetWindowSize(screen, &winw, &winh);
-+                    OUIL_HandleMouseButton(sdlevent.button.button,
++                    consumed = OUIL_HandleMouseButton(
++                        sdlevent.button.button,
 +                        sdlevent.type == SDL_MOUSEBUTTONDOWN,
 +                        sdlevent.button.x, sdlevent.button.y, winw, winh);
-+                }
-+                else if (usemouse && !nomouse && window_focused)
-+                {
-+                    I_HandleMouseEvent(&sdlevent);
++                    if (!consumed && usemouse && !nomouse && window_focused)
++                    {
++                        I_HandleMouseEvent(&sdlevent);
++                    }
 +                }
 +                break;
 +
@@ -75,7 +127,7 @@ index 6ff3b80..c525fea 100644
                  {
                      I_HandleMouseEvent(&sdlevent);
                  }
-@@ -487,9 +515,11 @@ void I_StartTic (void)
+@@ -487,9 +517,11 @@ void I_StartTic (void)
          return;
      }
  
@@ -88,7 +140,7 @@ index 6ff3b80..c525fea 100644
      {
          I_ReadMouse();
      }
-@@ -769,6 +799,19 @@ void I_FinishUpdate (void)
+@@ -769,6 +801,19 @@ void I_FinishUpdate (void)
      // Draw disk icon before blit, if necessary.
      V_DrawDiskIcon();
  
@@ -108,7 +160,7 @@ index 6ff3b80..c525fea 100644
      if (palette_to_set)
      {
          SDL_SetPaletteColors(screenbuffer->format->palette, palette, 0, 256);
-@@ -1506,6 +1549,9 @@ void I_InitGraphics(void)
+@@ -1506,6 +1551,9 @@ void I_InitGraphics(void)
  
      initialized = true;
  

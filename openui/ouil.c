@@ -86,7 +86,7 @@ struct expr {
     double lit_num;
     char *lit_str;
     /* reference / call head */
-    char *name;       /* ref name, call name, member field, assign target */
+    const char *name; /* ref name, call name, member field, assign target */
     int is_at;        /* call head written with @ */
     /* children */
     expr_t *a, *b, *c;
@@ -439,8 +439,8 @@ static char *to_string(ouil_t *o, const value_t *v) {
 }
 
 static int loose_equal(const value_t *a, const value_t *b) {
-    if (a->kind == V_UNRESOLVED) a = &(value_t){V_NULL};
-    if (b->kind == V_UNRESOLVED) b = &(value_t){V_NULL};
+    if (a->kind == V_UNRESOLVED) a = &(value_t){0};
+    if (b->kind == V_UNRESOLVED) b = &(value_t){0};
     if (a->kind == b->kind) {
         switch (a->kind) {
             case V_NULL: return 1;
@@ -972,9 +972,9 @@ static expr_t *parse_primary(parser_t *p) {
         return e ? e : new_expr(p, E_LIT);
     }
     if (is_op(t, "[")) {
+        int cap = 0;
         p->pos++; p->depth++;
         e = new_expr(p, E_ARRAY);
-        int cap = 0;
         while (pk(p)->kind != T_EOF && !is_op(pk(p), "]")) {
             skip_nl(p);
             if (is_op(pk(p), "]")) break;
@@ -991,10 +991,10 @@ static expr_t *parse_primary(parser_t *p) {
         return e;
     }
     if (is_op(t, "{")) {
-        p->pos++; p->depth++;
-        e = new_expr(p, E_OBJECT);
         int cap = 0;
         char **keys = NULL;
+        p->pos++; p->depth++;
+        e = new_expr(p, E_OBJECT);
         while (pk(p)->kind != T_EOF && !is_op(pk(p), "}")) {
             token_t *k;
             char *key;

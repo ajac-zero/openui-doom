@@ -24,6 +24,9 @@ int OUIL_HandleKey(int scancode, int down, int typed_char);
 int OUIL_HandleMouseButton(int button, int down, int mx, int my,
                            int win_w, int win_h);
 
+/* Window focus lost: release game-held keys/buttons once. */
+void OUIL_HandleFocusLost(void);
+
 /* Mouse wheel hook: 1 when consumed. */
 int OUIL_HandleWheel(int y);
 

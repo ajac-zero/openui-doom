@@ -201,17 +201,6 @@ static int wrap_next(wrap_t *w, int *start, int *len) {
     return 1;
 }
 
-static int text_lines(const char *s, int maxw_px, int scale) {
-    wrap_t w;
-    int st, ln, count = 0;
-    if (!s || !*s) return 1;
-    w.s = s; w.pos = 0; w.scale = scale;
-    w.max_chars = maxw_px / (8 * scale);
-    if (w.max_chars < 1) w.max_chars = 1;
-    while (wrap_next(&w, &st, &ln)) count++;
-    return count > 0 ? count : 1;
-}
-
 static int line_height(int scale) { return scale == 2 ? 18 : 10; }
 
 /* Paint wrapped text; returns height used. */
