@@ -1,0 +1,120 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index aa9d0a4..41a5582 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -86,6 +86,11 @@ set(GAME_SOURCE_FILES
+     i_timer.c           i_timer.h
+     i_video.c           i_video.h
+     i_videohr.c         i_videohr.h
++    openui/ouil.c       openui/ouil.h
++    openui/ouil_render.c
++    openui/ouil_doom.c  openui/ouil_doom.h
++                        openui/ouil_internal.h
++                        openui/font8x8_basic.h
+     i_winmusic.c
+     midifallback.c      midifallback.h
+     midifile.c          midifile.h
+diff --git a/src/i_video.c b/src/i_video.c
+index 6ff3b80..c525fea 100644
+--- a/src/i_video.c
++++ b/src/i_video.c
+@@ -39,6 +39,7 @@
+ #include "i_system.h"
+ #include "i_timer.h"
+ #include "i_video.h"
++#include "openui/ouil_doom.h"
+ #include "m_argv.h"
+ #include "m_config.h"
+ #include "m_misc.h"
+@@ -431,6 +432,11 @@ void I_GetEvent(void)
+         switch (sdlevent.type)
+         {
+             case SDL_KEYDOWN:
++                if (OUIL_HandleKey(sdlevent.key.keysym.scancode, 1,
++                                   (int)sdlevent.key.keysym.sym))
++                {
++                    break;
++                }
+                 if (ToggleFullScreenKeyShortcut(&sdlevent.key.keysym))
+                 {
+                     I_ToggleFullScreen();
+@@ -439,13 +445,35 @@ void I_GetEvent(void)
+                 // deliberate fall-though
+ 
+             case SDL_KEYUP:
++                if (OUIL_HandleKey(sdlevent.key.keysym.scancode, 0, 0))
++                {
++                    break;
++                }
+ 		I_HandleKeyboardEvent(&sdlevent);
+                 break;
+ 
+             case SDL_MOUSEBUTTONDOWN:
+             case SDL_MOUSEBUTTONUP:
++                if (OUIL_IsOpen())
++                {
++                    int winw = 0, winh = 0;
++                    SDL_GetWindowSize(screen, &winw, &winh);
++                    OUIL_HandleMouseButton(sdlevent.button.button,
++                        sdlevent.type == SDL_MOUSEBUTTONDOWN,
++                        sdlevent.button.x, sdlevent.button.y, winw, winh);
++                }
++                else if (usemouse && !nomouse && window_focused)
++                {
++                    I_HandleMouseEvent(&sdlevent);
++                }
++                break;
++
+             case SDL_MOUSEWHEEL:
+-                if (usemouse && !nomouse && window_focused)
++                if (OUIL_IsOpen())
++                {
++                    OUIL_HandleWheel(sdlevent.wheel.y);
++                }
++                else if (usemouse && !nomouse && window_focused)
+                 {
+                     I_HandleMouseEvent(&sdlevent);
+                 }
+@@ -487,9 +515,11 @@ void I_StartTic (void)
+         return;
+     }
+ 
++    OUIL_Pump();
++
+     I_GetEvent();
+ 
+-    if (usemouse && !nomouse && window_focused)
++    if (usemouse && !nomouse && window_focused && !OUIL_IsOpen())
+     {
+         I_ReadMouse();
+     }
+@@ -769,6 +799,19 @@ void I_FinishUpdate (void)
+     // Draw disk icon before blit, if necessary.
+     V_DrawDiskIcon();
+ 
++    // OpenUI overlay: painted into the paletted software framebuffer
++    // before the blit, so presentation (texture upload) is unchanged.
++    if (OUIL_IsOpen())
++    {
++        OUIL_Render(I_VideoBuffer, SCREENWIDTH, SCREENHEIGHT, palette);
++    }
++    else
++    {
++        OUIL_PostCloseClear(I_VideoBuffer, SCREENWIDTH, SCREENHEIGHT);
++        OUIL_CaptureGameFrame(I_VideoBuffer, SCREENWIDTH, SCREENHEIGHT,
++                              palette);
++    }
++
+     if (palette_to_set)
+     {
+         SDL_SetPaletteColors(screenbuffer->format->palette, palette, 0, 256);
+@@ -1506,6 +1549,9 @@ void I_InitGraphics(void)
+ 
+     initialized = true;
+ 
++    // OpenUI overlay adapter (parameters are opt-in; see ouil_doom.c)
++    OUIL_Init();
++
+     // Call I_ShutdownGraphics on quit
+ 
+     I_AtExit(I_ShutdownGraphics, true);

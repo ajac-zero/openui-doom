@@ -1,0 +1,551 @@
+/*
+ * test_ouil.c -- OpenUI Lang core tests: streaming equivalence,
+ * partial input, malformed/oversized input, expressions, built-ins,
+ * state/actions, editing merge, and rendered-frame invariants.
+ * Exit status = number of failed checks (capped at 250).
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ouil.h"
+
+static int checks = 0, failures = 0;
+
+#define CHECK(cond, msg) do { \
+    checks++; \
+    if (!(cond)) { failures++; printf("FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); } \
+} while (0)
+
+static char treebuf[65536];
+
+static const char *tree_of(ouil_t *o) {
+    ouil_dump_tree(o, treebuf, sizeof(treebuf));
+    return treebuf;
+}
+
+static int contains(const char *hay, const char *needle) {
+    return hay && needle && strstr(hay, needle) != NULL;
+}
+
+static void feed_str(ouil_t *o, const char *s) {
+    ouil_feed(o, s, strlen(s));
+}
+
+static void render(ouil_t *o) {
+    static unsigned char fb[320 * 200];
+    ouil_render(o, fb, 320, 200);
+}
+
+static int find_button(ouil_t *o, const char *label) {
+    int i;
+    render(o);
+    for (i = 0; i < ouil_interactive_count(o); i++)
+        if (strcmp(ouil_interactive_label(o, i), label) == 0) return i;
+    return -1;
+}
+
+static void state_str(ouil_t *o, const char *name, char *buf, size_t cap) {
+    /* ensure defaults are applied */
+    render(o);
+    ouil_state_get_string(o, name, buf, cap);
+}
+
+/* Rich program used for chunk-equivalence. */
+static const char *RICH =
+    "root = Stack([header, chart, metrics, actions])\n"
+    "header = Header(\"Tokyo Weekend\", \"3 days\")\n"
+    "chart = BarChart(labels, [stay, food])\n"
+    "labels = [\"Fri\", \"Sat\", \"Sun\"]\n"
+    "stay = Series(\"Stay\", [180, 180, 120])\n"
+    "food = Series(\"Food\", [90, 140, 110])\n"
+    "metrics = Stack([m1, m2], \"row\")\n"
+    "m1 = Metric(\"Total\", @Sum(stayVals) + @Sum(foodVals))\n"
+    "stayVals = [180, 180, 120]\n"
+    "foodVals = [90, 140, 110]\n"
+    "m2 = Metric(\"Days\", @Count(labels))\n"
+    "$tab = \"stay\"\n"
+    "actions = Stack([b1, b2])\n"
+    "b1 = Button(\"Show food\", @Set($tab, \"food\"))\n"
+    "b2 = Button(\"Reset\", @Reset($tab))\n";
+
+static void test_chunk_equivalence(void) {
+    ouil_t *a = ouil_new(), *b = ouil_new(), *c = ouil_new();
+    char ta[65536], tb[65536], tc[65536];
+    size_t i, n = strlen(RICH);
+    unsigned seed = 12345;
+    size_t pos = 0;
+
+    feed_str(a, RICH);
+    ouil_end_stream(a);
+    snprintf(ta, sizeof(ta), "%s", tree_of(a));
+
+    for (i = 0; i < n; i++) ouil_feed(b, RICH + i, 1);
+    ouil_end_stream(b);
+    snprintf(tb, sizeof(tb), "%s", tree_of(b));
+
+    while (pos < n) {
+        size_t chunk;
+        seed = seed * 1103515245u + 12345u;
+        chunk = 1 + ((seed >> 16) % 37);
+        if (chunk > n - pos) chunk = n - pos;
+        ouil_feed(c, RICH + pos, chunk);
+        pos += chunk;
+    }
+    ouil_end_stream(c);
+    snprintf(tc, sizeof(tc), "%s", tree_of(c));
+
+    CHECK(strcmp(ta, tb) == 0, "batch == byte-by-byte (streaming equals batch)");
+    CHECK(strcmp(ta, tc) == 0, "batch == random chunks");
+    CHECK(contains(ta, "Header(title=\"Tokyo Weekend\""), "rich tree has header");
+    CHECK(contains(ta, "value=820"), "@Sum over plucked series values = 820");
+    CHECK(contains(ta, "value=3"), "@Count(labels) = 3");
+    ouil_free(a); ouil_free(b); ouil_free(c);
+}
+
+static void test_partial_stream(void) {
+    ouil_t *o = ouil_new();
+    { const char *pp = "root = Stack([Text(\"Hel"; ouil_feed(o, pp, strlen(pp)); }
+    render(o);
+    CHECK(contains(tree_of(o), "\"Hel\""), "unterminated string closes implicitly mid-stream");
+    feed_str(o, "lo world\")])\n");
+    CHECK(contains(tree_of(o), "\"Hello world\""), "string completes when rest arrives");
+    /* partial bracket: root already renders an (empty) card */
+    ouil_free(o);
+    o = ouil_new();
+    feed_str(o, "root = Card(\"T\", [Text(\"x\")");
+    CHECK(contains(tree_of(o), "Card(title=\"T\""), "unclosed brackets close implicitly");
+    ouil_free(o);
+}
+
+static void test_fences_comments_markers(void) {
+    ouil_t *o = ouil_new();
+    feed_str(o,
+        "Some prose from the model.\n"
+        "```openui-js\n"
+        "var x = \"not the program\";\n"
+        "```\n"
+        "```openui\n"
+        "// a comment line\n"
+        "root = Stack([Text(\"In fence\")]) # trailing comment\n"
+        "```\n"
+        "trailing prose\n");
+    ouil_end_stream(o);
+    CHECK(contains(tree_of(o), "\"In fence\""), "fence extraction picks program block, skips js");
+    ouil_free(o);
+
+    o = ouil_new();
+    feed_str(o, "]]>openui:content?library=doomui@1\n"
+                "root = Stack([Text(\"Marked\")])\n"
+                "]]>openui:end\n");
+    ouil_end_stream(o);
+    CHECK(contains(tree_of(o), "\"Marked\""), "stored-format marker lines are stripped");
+    ouil_free(o);
+
+    /* code following the fence tag on the opening line */
+    o = ouil_new();
+    feed_str(o, "```openui root = Stack([Text(\"Same line\")])\n```\n");
+    ouil_end_stream(o);
+    CHECK(contains(tree_of(o), "\"Same line\""), "code after fence tag is kept");
+    ouil_free(o);
+}
+
+static void test_malformed(void) {
+    ouil_t *o = ouil_new();
+    int i, found = 0;
+    feed_str(o,
+        "this is not a statement\n"
+        "root = Stack([Text(\"ok\"), chart, metric])\n"
+        "chart = PieChart([1, 2])\n"
+        "metric = Metric(\"only label\")\n"
+        "bad = BarChart(\"nope\", [])\n"
+        "= = =\n"
+        "x = \n");
+    ouil_end_stream(o);
+    render(o);
+    {
+        const char *t = tree_of(o);
+        CHECK(contains(t, "\"ok\""), "valid sibling still renders after malformed input");
+        CHECK(!contains(t, "PieChart"), "unknown component dropped");
+        CHECK(!contains(t, "Metric("), "missing-required component dropped");
+    }
+    for (i = 0; i < ouil_error_count(o); i++) {
+        const char *e = ouil_error_line(o, i);
+        if (e && strstr(e, "unknown-component")) found = 1;
+    }
+    CHECK(found, "unknown-component diagnostic reported");
+    ouil_free(o);
+
+    /* cycle references must not hang or crash */
+    o = ouil_new();
+    feed_str(o, "root = Stack([a])\na = b\nb = a\n");
+    ouil_end_stream(o);
+    render(o);
+    CHECK(ouil_interactive_count(o) == 0, "reference cycle renders empty, no crash");
+    ouil_free(o);
+}
+
+static void test_oversized(void) {
+    ouil_t *o = ouil_new();
+    size_t big = OUIL_MAX_INPUT + 65536;
+    char *buf = (char *)malloc(big);
+    int i, found = 0;
+    CHECK(buf != NULL, "oversized fixture allocation");
+    if (!buf) { ouil_free(o); return; }
+    memset(buf, 'a', big - 1);
+    buf[big - 1] = 0;
+    feed_str(o, "root = Stack([Text(\"prefix\")])\n");
+    ouil_feed(o, buf, big - 1);
+    CHECK(ouil_oversized(o) == 1, "oversized flag set past cap");
+    CHECK(ouil_input_bytes(o) == OUIL_MAX_INPUT, "retained input capped at OUIL_MAX_INPUT");
+    render(o);
+    CHECK(contains(tree_of(o), "\"prefix\""), "retained prefix still renders");
+    for (i = 0; i < ouil_error_count(o); i++)
+        if (strstr(ouil_error_line(o, i), "oversized-input")) found = 1;
+    CHECK(found, "oversized-input diagnostic reported");
+    free(buf);
+    ouil_free(o);
+}
+
+static void check_expr(const char *expr, const char *expect, const char *msg) {
+    char prog[512];
+    ouil_t *o = ouil_new();
+    snprintf(prog, sizeof(prog), "root = Stack([Text(%s)])\n", expr);
+    feed_str(o, prog);
+    ouil_end_stream(o);
+    CHECK(contains(tree_of(o), expect), msg);
+    ouil_free(o);
+}
+
+static void test_expressions(void) {
+    check_expr("1 + 2 * 3", "\"7\"", "precedence: * before +");
+    check_expr("(1 + 2) * 3", "\"9\"", "parentheses");
+    check_expr("5 == \"5\"", "\"true\"", "loose equality number/string");
+    check_expr("\"\" == 0", "\"true\"", "loose equality empty string/0 (JS)");
+    check_expr("null == 0", "\"false\"", "null != 0 loose");
+    check_expr("7 / 0", "\"0\"", "division by zero gives 0");
+    check_expr("7 % 0", "\"0\"", "modulo by zero gives 0");
+    check_expr("\"a\" + null", "\"a\"", "string + null joins with empty");
+    check_expr("null + 1", "\"1\"", "null + 1 numeric");
+    check_expr("\"5\" * 2", "\"10\"", "string coerced by *");
+    check_expr("-\"3\"", "\"-3\"", "unary minus coerces");
+    check_expr("!0", "\"true\"", "!0 is true");
+    check_expr("0 && \"no\"", "\"0\"", "&& returns deciding operand");
+    check_expr("$u || \"fallback\"", "\"fallback\"", "undeclared $var is null, || fallback");
+    check_expr("1 > 0 ? \"yes\" : \"no\"", "\"yes\"", "ternary true branch");
+    check_expr("@Count([1, 2, 3])", "\"3\"", "@Count");
+    check_expr("@Sum([1, 2, 3])", "\"6\"", "@Sum");
+    check_expr("@Avg([2, 4])", "\"3\"", "@Avg");
+    check_expr("@Min([3, 1, 2])", "\"1\"", "@Min");
+    check_expr("@Max([3, 1, 2])", "\"3\"", "@Max");
+    check_expr("@First([9, 8])", "\"9\"", "@First");
+    check_expr("@Last([9, 8])", "\"8\"", "@Last");
+    check_expr("@Round(2.5)", "\"3\"", "@Round half up (JS Math.round)");
+    check_expr("@Abs(-4)", "\"4\"", "@Abs");
+    check_expr("@Floor(2.9)", "\"2\"", "@Floor");
+    check_expr("@Ceil(2.1)", "\"3\"", "@Ceil");
+    check_expr("@Count(@Filter([1, 2, 3], \"\", \">\", 1))", "\"2\"", "@Filter with empty field");
+    check_expr("@First(@Sort([\"b\", \"a\"], \"\"))", "\"a\"", "@Sort strings ascending");
+    check_expr("@First(@Sort([3, 1, 2], \"\", \"desc\"))", "\"3\"", "@Sort descending");
+    check_expr("@Sum([1, -2])", "\"-1\"", "negative literal element");
+    check_expr("@Count([1, -2])", "\"2\"", "comma-separated negative is its own element");
+    check_expr("\"x\" + \"y\" + 1", "\"xy1\"", "string concat chain");
+}
+
+static void test_member_and_pluck(void) {
+    ouil_t *o = ouil_new();
+    feed_str(o,
+        "root = Stack([Table([names, ns])])\n"
+        "rows = [{name: \"a\", n: 1}, {name: \"b\"}]\n"
+        "names = Col(\"names\", rows.name)\n"
+        "ns = Col(\"ns\", rows.n)\n");
+    ouil_end_stream(o);
+    {
+        const char *t = tree_of(o);
+        CHECK(contains(t, "[\"a\",\"b\"]"), "member pluck over array");
+        CHECK(contains(t, "[1,null]"), "pluck fills null for missing field");
+    }
+    ouil_free(o);
+
+    o = ouil_new();
+    feed_str(o, "root = Stack([Text(o.k), Text(rows.length)])\n"
+                "o = {k: \"v\"}\nrows = [1, 2, 3]\n");
+    ouil_end_stream(o);
+    {
+        const char *t = tree_of(o);
+        CHECK(contains(t, "\"v\""), "object member access");
+        CHECK(contains(t, "\"3\""), ".length on array");
+    }
+    ouil_free(o);
+}
+
+static void test_state_and_actions(void) {
+    ouil_t *o = ouil_new();
+    char sbuf[128];
+    int b;
+    feed_str(o,
+        "$count = 1\n"
+        "$sel = \"a\"\n"
+        "root = Stack([Text(\"count=\" + $count), bump, pickb, reset, go, docs])\n"
+        "bump = Button(\"Bump\", Action([@Set($count, $count + 1)]))\n"
+        "pickb = Button(\"PickB\", @Set($sel, \"b\"))\n"
+        "reset = Button(\"Reset\", @Reset($count))\n"
+        "go = Button(\"Go\", @ToAssistant(\"hello\", {n: 1}))\n"
+        "docs = Button(\"Docs\", @OpenUrl(\"https://example.com\"))\n");
+    ouil_end_stream(o);
+
+    b = find_button(o, "Bump");
+    CHECK(b >= 0, "Bump button registered");
+    CHECK(ouil_activate(o, b) == 1, "activate Bump runs action");
+    state_str(o, "$count", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "2") == 0, "@Set($count, $count+1) -> 2");
+
+    b = find_button(o, "Bump");
+    ouil_activate(o, b);
+    state_str(o, "$count", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "3") == 0, "second Bump -> 3 (state persists across renders)");
+
+    b = find_button(o, "Reset");
+    ouil_activate(o, b);
+    state_str(o, "$count", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "1") == 0, "@Reset restores declared default");
+
+    b = find_button(o, "PickB");
+    ouil_activate(o, b);
+    state_str(o, "$sel", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "b") == 0, "single @Set without Action() wrapper works");
+
+    b = find_button(o, "Go");
+    ouil_activate(o, b);
+    CHECK(ouil_last_event(o) &&
+          strstr(ouil_last_event(o), "continue_conversation\thello") != NULL,
+          "@ToAssistant emits continue_conversation event");
+
+    b = find_button(o, "Docs");
+    ouil_activate(o, b);
+    CHECK(ouil_last_event(o) &&
+          strstr(ouil_last_event(o), "open_url\thttps://example.com") != NULL,
+          "@OpenUrl emits open_url event");
+
+    ouil_free(o);
+}
+
+static void test_run_mutation_and_query(void) {
+    ouil_t *o = ouil_new();
+    int b;
+    feed_str(o,
+        "root = Stack([Text(@Count(data.rows)), Text(m.status), go])\n"
+        "data = Query(\"list\", {}, {rows: [1, 2]})\n"
+        "m = Mutation(\"make\", {})\n"
+        "go = Button(\"Make\", @Run(m))\n");
+    ouil_end_stream(o);
+    CHECK(contains(tree_of(o), "\"2\""), "Query resolves to its declared default (no host tools)");
+    CHECK(contains(tree_of(o), "\"idle\""), "Mutation starts idle");
+    b = find_button(o, "Make");
+    CHECK(b >= 0 && ouil_activate(o, b) == 1, "@Run(mutation) activates");
+    CHECK(contains(tree_of(o), "\"success\""), "Mutation status success after @Run (no tool: host event only)");
+    CHECK(ouil_last_event(o) && strstr(ouil_last_event(o), "run\tm") != NULL,
+          "@Run emits host run event");
+    ouil_free(o);
+
+    /* inline Query in a value position drops that element */
+    o = ouil_new();
+    feed_str(o, "root = Stack([Text(\"a\"), Query(\"t\", {}, {}), Text(\"b\")])\n");
+    ouil_end_stream(o);
+    render(o);
+    {
+        const char *t = tree_of(o);
+        CHECK(contains(t, "\"a\"") && contains(t, "\"b\""), "inline Query drops element, siblings render");
+    }
+    ouil_free(o);
+}
+
+static void test_each_capture(void) {
+    ouil_t *o = ouil_new();
+    char sbuf[64];
+    int b;
+    feed_str(o,
+        "$picked = 0\n"
+        "root = Stack([Text(\"picked=\" + $picked), rows])\n"
+        "items = [{id: 1}, {id: 2}, {id: 3}]\n"
+        "rows = @Each(items, \"t\", Button(\"Item\" + t.id, @Set($picked, t.id)))\n");
+    ouil_end_stream(o);
+    b = find_button(o, "Item2");
+    CHECK(b >= 0, "@Each produced per-element buttons");
+    ouil_activate(o, b);
+    state_str(o, "$picked", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "2") == 0, "@Each action captures its own element (2)");
+    b = find_button(o, "Item3");
+    ouil_activate(o, b);
+    state_str(o, "$picked", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "3") == 0, "@Each action captures its own element (3)");
+    ouil_free(o);
+}
+
+static void test_select_and_input(void) {
+    ouil_t *o = ouil_new();
+    char sbuf[128];
+    int b;
+    feed_str(o,
+        "$tab = \"one\"\n"
+        "$name = \"\"\n"
+        "root = Stack([sel, inp, Text($tab + \":\" + $name)])\n"
+        "sel = Select(\"tab\", [SelectItem(\"one\", \"One\"), SelectItem(\"two\", \"Two\")], $tab)\n"
+        "inp = Input(\"name\", \"Your name\", $name)\n");
+    ouil_end_stream(o);
+    render(o);
+    CHECK(ouil_interactive_count(o) == 2, "Select+Input registered interactives");
+    CHECK(ouil_activate(o, 0) == 1, "activate Select cycles value");
+    state_str(o, "$tab", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "two") == 0, "Select binding wrote $tab=two");
+    CHECK(contains(tree_of(o), "\"two:\""), "dependents re-render from bound state");
+
+    /* focus Input (index 1) and type */
+    render(o);
+    ouil_key(o, OUIL_KEY_DOWN, 0);
+    CHECK(ouil_focus_index(o) == 1, "Down moves focus to Input");
+    ouil_key(o, OUIL_KEY_CHAR, 'B');
+    ouil_key(o, OUIL_KEY_CHAR, 'o');
+    state_str(o, "$name", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "Bo") == 0, "typing writes Input $binding");
+    ouil_key(o, OUIL_KEY_BACKSPACE, 0);
+    state_str(o, "$name", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "B") == 0, "Backspace edits Input binding");
+    (void)b;
+    ouil_free(o);
+}
+
+static void test_entry_rules(void) {
+    ouil_t *o = ouil_new();
+    feed_str(o, "page = Stack([Text(\"fallback\")])\n");
+    ouil_end_stream(o);
+    CHECK(contains(tree_of(o), "\"fallback\""), "no root stmt: first Stack call is entry");
+    ouil_free(o);
+
+    o = ouil_new();
+    feed_str(o, "root = \"not a component\"\n");
+    ouil_end_stream(o);
+    render(o);
+    {
+        int i, found = 0;
+        for (i = 0; i < ouil_error_count(o); i++)
+            if (strstr(ouil_error_line(o, i), "no-root")) found = 1;
+        CHECK(found, "root-not-component reports fatal no-root at stream end");
+    }
+    ouil_free(o);
+
+    /* $x = Card(...) is a state declaration, never the entry */
+    o = ouil_new();
+    feed_str(o, "$x = Stack([Text(\"no\")])\n");
+    ouil_end_stream(o);
+    render(o);
+    CHECK(!contains(tree_of(o), "\"no\""), "state declaration is never entry");
+    ouil_free(o);
+}
+
+static void test_duplicates_and_pending(void) {
+    ouil_t *o = ouil_new();
+    feed_str(o, "root = Stack([t])\nt = Text(\"one\")\n");
+    render(o);
+    /* pending (implicitly closed) redefinition must not replace it */
+    feed_str(o, "t = Header(\"tw");
+    CHECK(contains(tree_of(o), "\"one\""),
+          "pending implicitly-closed statement does not overwrite completed");
+    ouil_free(o);
+
+    o = ouil_new();
+    feed_str(o, "root = Stack([t])\nt = Text(\"one\")\nt = Text(\"two\")\n");
+    ouil_end_stream(o);
+    CHECK(contains(tree_of(o), "\"two\""), "later completed definition wins");
+    ouil_free(o);
+}
+
+static void test_multiline_ternary(void) {
+    ouil_t *o = ouil_new();
+    feed_str(o,
+        "$n = 0\n"
+        "root = Stack([Text(s)])\n"
+        "s = $n > 0\n"
+        "  ? \"some\"\n"
+        "  : \"none\"\n");
+    ouil_end_stream(o);
+    CHECK(contains(tree_of(o), "\"none\""), "multiline ternary joins into one statement");
+    ouil_free(o);
+}
+
+static void test_edit_merge(void) {
+    ouil_t *o = ouil_new();
+    feed_str(o, "root = Stack([a, b])\na = Text(\"A\")\nb = Text(\"B\")\n");
+    ouil_end_stream(o);
+    { const char *pp = "root = Stack([a, b, c])\na = Text(\"A2\")\nc = Text(\"C\")\n"; ouil_merge_patch(o, pp, strlen(pp)); }
+    {
+        const char *t = tree_of(o);
+        CHECK(contains(t, "\"A2\"") && contains(t, "\"C\""),
+              "patch merge replaces and adds statements");
+    }
+    { const char *pp = "b = null\n"; ouil_merge_patch(o, pp, strlen(pp)); }
+    {
+        const char *t = tree_of(o);
+        CHECK(!contains(t, "\"B\""), "patch name=null deletes statement");
+    }
+    ouil_free(o);
+}
+
+static unsigned long frame_hash(const unsigned char *fb, int n) {
+    unsigned long h = 5381;
+    int i;
+    for (i = 0; i < n; i++) h = h * 33 + fb[i];
+    return h;
+}
+
+static void test_rendered_frames(void) {
+    static unsigned char fb1[320 * 200], fb2[320 * 200];
+    ouil_t *o = ouil_new();
+    int i, nonbg = 0;
+    feed_str(o, RICH);
+    ouil_end_stream(o);
+    ouil_render(o, fb1, 320, 200);
+    ouil_render(o, fb2, 320, 200);
+    CHECK(memcmp(fb1, fb2, sizeof(fb1)) == 0, "render is deterministic (same state -> same frame)");
+    for (i = 0; i < 320 * 200; i++)
+        if (fb1[i] != OUIL_P_BG) nonbg++;
+    CHECK(nonbg > 2000, "frame paints substantial non-background content");
+    CHECK(ouil_interactive_count(o) >= 2, "demo frame registers Buttons");
+    /* hit-test the first button's label area via public API coherence:
+     * focus starts at 0; activating focus must run its @Set */
+    ouil_activate(o, ouil_focus_index(o));
+    {
+        char sbuf[64];
+        ouil_state_get_string(o, "$tab", sbuf, sizeof(sbuf));
+        CHECK(strcmp(sbuf, "food") == 0, "focused button activation changes state");
+    }
+    /* different sizes do not crash */
+    {
+        static unsigned char small[160 * 120];
+        ouil_render(o, small, 160, 120);
+        CHECK(1, "renders at 160x120 without crash");
+    }
+    ouil_free(o);
+    (void)frame_hash;
+}
+
+int main(void) {
+    test_chunk_equivalence();
+    test_partial_stream();
+    test_fences_comments_markers();
+    test_malformed();
+    test_oversized();
+    test_expressions();
+    test_member_and_pluck();
+    test_state_and_actions();
+    test_run_mutation_and_query();
+    test_each_capture();
+    test_select_and_input();
+    test_entry_rules();
+    test_duplicates_and_pending();
+    test_multiline_ternary();
+    test_edit_merge();
+    test_rendered_frames();
+    printf("checks=%d failures=%d\n", checks, failures);
+    return failures > 200 ? 200 : failures;
+}
