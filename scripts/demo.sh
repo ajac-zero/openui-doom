@@ -18,16 +18,36 @@ BIN=build/choco-openui/src/chocolate-doom
 WAD=build/wads/freedoom-0.9/freedoom1.wad
 COMMON="-iwad $WAD -window -nomusic -nosound -config build/home/choco.cfg"
 mkdir -p build/home build/shots
+# Headless runs set XSCREENSAVER_WINDOW=1 (below): Chocolate Doom
+# skips its ENDOOM keypress wait in screensaver mode, so I_Quit
+# actually exits under SDL_VIDEODRIVER=dummy instead of hanging.
 
 case "${1:-hud}" in
     voice)
         # Iris speaks OpenUI Lang (+ immediate @Action lines) straight
         # into the mini-HUD. uv/PEP 723 keeps faster-whisper +
         # sounddevice + numpy out of the system Python (M1-ready).
-        uv run scripts/iris_voice.py --telemetry build/shots/telemetry.json | \
-        exec "$BIN" $COMMON -warp 1 1 -openui-stdin -openui-hud \
+        # The companion runs through a FIFO in the background and is
+        # killed by the trap when Doom exits -- no orphaned mic
+        # listener survives closing the game (iris_voice.py also
+        # exits cleanly on BrokenPipeError; the kill covers the case
+        # where it is blocked waiting for speech, not writing).
+        mkdir -p build/shots
+        rm -f build/shots/voice.fifo
+        mkfifo build/shots/voice.fifo
+        uv run scripts/iris_voice.py \
+            --telemetry build/shots/telemetry.json \
+            > build/shots/voice.fifo 2>build/shots/voice.log &
+        VOICE_PID=$!
+        trap 'kill $VOICE_PID 2>/dev/null || true; wait $VOICE_PID 2>/dev/null || true; rm -f build/shots/voice.fifo' EXIT INT TERM
+        "$BIN" $COMMON -warp 1 1 -openui-stdin -openui-hud \
             -openui-events-out build/shots/events.ndjson \
-            -openui-telemetry-out build/shots/telemetry.json
+            -openui-telemetry-out build/shots/telemetry.json \
+            < build/shots/voice.fifo
+        kill $VOICE_PID 2>/dev/null || true
+        wait $VOICE_PID 2>/dev/null || true
+        rm -f build/shots/voice.fifo
+        trap - EXIT INT TERM
         ;;
     live)
         exec "$BIN" $COMMON -warp 1 1 -openui-stdin -openui-hud \
@@ -35,7 +55,7 @@ case "${1:-hud}" in
             -openui-telemetry-out build/shots/telemetry.json
         ;;
     auto)
-        HOME=build/home SDL_VIDEODRIVER=dummy "$BIN" $COMMON -warp 1 1 \
+        HOME=build/home XSCREENSAVER_WINDOW=1 SDL_VIDEODRIVER=dummy "$BIN" $COMMON -warp 1 1 \
             -openui-hud -openui-auto \
             -openui-shot build/shots \
             -openui-events-out build/shots/events.ndjson \

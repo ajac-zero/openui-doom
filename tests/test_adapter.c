@@ -61,6 +61,16 @@ void OUIL_ReleaseGameKey(int scancode) {
 }
 void OUIL_ReleaseGameMouse(void) { release_mouse_calls++; }
 
+/* Milestone 5 showcase driver stub: records synthetic presses. */
+static int post_key_count[512];
+static int post_key_down_count[512];
+void OUIL_PostGameKey(int scancode, int down) {
+    if (scancode >= 0 && scancode < 512) {
+        post_key_count[scancode]++;
+        if (down) post_key_down_count[scancode]++;
+    }
+}
+
 /* --- stub OUIL_Game* bridge (ouil_game.h) -------------------------- */
 
 static ouil_game_state_t stub_state;

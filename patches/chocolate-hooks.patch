@@ -30,7 +30,7 @@ diff --git a/src/i_input.c b/src/i_input.c
 index 091aa6b..8535e51 100644
 --- a/src/i_input.c
 +++ b/src/i_input.c
-@@ -285,6 +285,38 @@ void I_HandleKeyboardEvent(SDL_Event *sdlevent)
+@@ -285,6 +285,58 @@ void I_HandleKeyboardEvent(SDL_Event *sdlevent)
      }
  }
  
@@ -64,6 +64,26 @@ index 091aa6b..8535e51 100644
 +    event.data2 = 0;
 +    event.data3 = 0;
 +    D_PostEvent(&event);
++}
++
++// OpenUI showcase driver (Milestone 5): post a single press or
++// release through the normal engine event queue, so scripted
++// headless gameplay uses the same input path as a real player.
++void OUIL_PostGameKey(int scancode, int down)
++{
++    SDL_Keysym keysym;
++    event_t event;
++
++    memset(&keysym, 0, sizeof(keysym));
++    keysym.scancode = (SDL_Scancode)scancode;
++    event.type = down ? ev_keydown : ev_keyup;
++    event.data1 = TranslateKey(&keysym);
++    event.data2 = 0;
++    event.data3 = 0;
++    if (event.data1 != 0)
++    {
++        D_PostEvent(&event);
++    }
 +}
 +
  void I_StartTextInput(int x1, int y1, int x2, int y2)

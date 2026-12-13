@@ -16,6 +16,7 @@ scripts/demo.sh          # build (pinned deps) + IRIS HUD in E1M1 (non-blocking)
 scripts/demo.sh tokyo    # the original Tokyo weekend replay demo (modal)
 scripts/demo.sh voice    # hands-free local Whisper voice companion ("Iris, ...")
 scripts/demo.sh auto     # headless evidence run -> build/shots/*.ppm
+scripts/record_demo.sh   # 52s showcase video -> build/openui-doom-demo.mp4
 cat demo/tactical.openui | scripts/demo.sh live
 scripts/ask.sh "get me to safety" | scripts/demo.sh live   # LLM bridge (needs API key env)
 scripts/test.sh          # core tests + official conformance fixtures
@@ -44,10 +45,12 @@ straight through. Press **F** (or F9) for a card's primary action,
 `` ` `` to dismiss/summon a card on demand; cards auto-dismiss
 after ~5s (FLANK ~3.5s). `scripts/demo.sh voice` pipes the local
 Whisper companion (`uv run scripts/iris_voice.py`, PEP 723) into
-the game: say *"Iris, where's the medkit?"*, *"Iris, switch to
-shotgun"* or *"Iris, hide radar"* and Iris answers with a compact
-card plus an immediate `@TrackTarget`/`@EquipWeapon`/
-`@ToggleRadar` action line. The blocking modal visor is still
+the game — a translucent green **VOICE READY** pulse shows the
+moment the mic is hot (6 s utterance cap; closing Doom exits the
+companion cleanly, no orphaned mic listener). Say *"Iris, where's
+the medkit?"*, *"Iris, switch to shotgun"* or *"Iris, hide
+radar"* and Iris answers with a compact card plus an immediate
+`@TrackTarget`/`@EquipWeapon`/`@ToggleRadar` action line. The blocking modal visor is still
 available with `-openui-modal` (`scripts/demo.sh tokyo`): press
 `` ` `` or F9 to toggle it, arrows + Enter drive every control,
 and a successful equip/target pick closes it back to gameplay.
@@ -86,6 +89,19 @@ and a successful equip/target pick closes it back to gameplay.
   locked on the medkit, a voice-threat card, and clean gameplay
   again with the radar toggled off — zero residue, status bar
   intact in every frame.
+- Showcase video (Milestone 5): `scripts/record_demo.sh` builds the
+  engine, confirms live voice generation with a real Whisper WAV
+  check (*"Iris, where is the nearest medkit?"* via `say` + local
+  faster-whisper), then captures real headless framebuffer frames
+  (`-openui-record-rgb`): a 42 s scripted E1M1 drive
+  (`-openui-showcase`, 1470 tics of genuine movement/firing through
+  the engine event queue — radar cruise, voice MEDKIT card +
+  waypoint compass, FLANK alert + F-track, voice THREAT card,
+  radar-off clean finish) plus a 10 s modal Tokyo demo (Cards,
+  BarChart, buttons on the 256-colour framebuffer). It encodes
+  `build/openui-doom-demo.mp4` at 1280×800 (4× nearest-neighbour,
+  35 fps, H.264) with act captions and synthesized voice-prompt
+  audio — 52 s total, temporary `.rgb` streams cleaned up.
 
 ## Licences
 
