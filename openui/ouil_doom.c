@@ -329,6 +329,11 @@ static void iris_dismiss(void) {
     hud_pending_len = hud_pending_pos = 0;
     hud_deadline_tic = -1;
     hud_just_hidden = 1;
+    /* Repaint the marble border + status bar now (dismissal happens
+     * in the tic/event pump, before the next D_Display repaints the
+     * viewport), so no card residue survives on the border at any
+     * screenblocks setting. */
+    OUIL_GameRefreshHUD();
 }
 
 /* Queue a compact card to stream into the corner HUD at
@@ -1279,10 +1284,15 @@ void OUIL_CaptureQueued(unsigned char *vbuf, int w, int h,
 }
 
 /* Paint the IRIS corner HUD card into its top-right rect
- * (166,16,150x74). Only that rect is touched: the center viewport,
- * the weapon and the status bar (y=168..199) stay 100% intact, and
- * nothing is darkened outside the card. One clear pass runs on the
- * frame after dismissal so no stale card pixels survive. */
+ * (152,16,150x74), ending at x=302 inside the inner viewport.
+ * Only that rect is touched: the center viewport, the weapon and
+ * the status bar (y=168..199) stay 100% intact, and nothing is
+ * darkened outside the card. On dismissal the card is NOT erased
+ * here: iris_dismiss already repainted the marble border via
+ * OUIL_GameRefreshHUD (R_FillBackScreen) in the pump, and the next
+ * D_Display repaints the whole viewport over the card's pixels --
+ * zeroing the rect here would instead strand black pixels on the
+ * static border whenever screenblocks shrinks the viewport. */
 void OUIL_PaintHudCorner(unsigned char *vbuf, int w, int h,
                          const void *palette_rgba) {
     const unsigned char *pal = (const unsigned char *)palette_rgba;
@@ -1290,10 +1300,7 @@ void OUIL_PaintHudCorner(unsigned char *vbuf, int w, int h,
     if (!O || !vbuf || !pal || w != 320 || h != 200) return;
     if (!hud_mode) return;
     if (hud_just_hidden) {
-        hud_just_hidden = 0;
-        for (y = OUIL_HUD_Y; y < OUIL_HUD_Y + OUIL_HUD_H; y++)
-            memset(vbuf + (size_t)y * (size_t)w + OUIL_HUD_X, 0,
-                   OUIL_HUD_W);
+        hud_just_hidden = 0; /* border refresh already done at dismiss */
         return;
     }
     if (!hud_visible) return;

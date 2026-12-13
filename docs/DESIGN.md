@@ -44,7 +44,7 @@ into `src/openui/`, applies the hooks patch, and builds with CMake
 `-openui-hud` (the default) replaces the blocking visor with a
 non-blocking corner HUD: `OUIL_IsOpen()` stays false so gameplay
 input is never intercepted, and compact event cards stream into a
-150x74 rect at top-right (166,16) — the center viewport, weapon,
+150x74 rect at top-right (152,16) — the center viewport, weapon,
 status bar (y=168..199) and the waypoint compass strip (y=2..13)
 are untouched. A pure state-diffing detector in `ouil_game.c`
 (`OUIL_GamePollEvent`, zero allocation, cooldown-gated) watches

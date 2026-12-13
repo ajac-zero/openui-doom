@@ -1053,7 +1053,12 @@ static void test_hud_passthrough_and_hotkeys(void) {
 
     /* F fires the primary action and dismisses cleanly */
     stub_exec_calls = 0; stub_exec_ret = 1;
-    CHECK(kd(SDL_SCANCODE_F) == 1, "F consumed while card visible");
+    {
+        int refresh_before = stub_refresh_count;
+        CHECK(kd(SDL_SCANCODE_F) == 1, "F consumed while card visible");
+        CHECK(stub_refresh_count > refresh_before,
+              "dismiss refreshes border+status bar (no residue)");
+    }
     CHECK(stub_exec_calls == 1 &&
           strcmp(stub_exec_action, "TrackTarget") == 0 &&
           strcmp(stub_exec_arg, "exit") == 0,
@@ -1063,15 +1068,20 @@ static void test_hud_passthrough_and_hotkeys(void) {
     CHECK(kd(SDL_SCANCODE_F) == 0 && ku(SDL_SCANCODE_F) == 0,
           "F belongs to the game when no card shows");
 
-    /* one clear pass after dismissal, then untouched again */
-    memset(vbuf, 9, sizeof(vbuf));
-    OUIL_Render(vbuf, 320, 200, test_pal);
-    CHECK(vbuf[(OUIL_HUD_Y + 30) * 320 + OUIL_HUD_X + 30] == 0,
-          "dismissed card rect cleared once");
+    /* after dismissal PaintHudCorner paints nothing (the engine
+     * border refresh + next viewport repaint own those pixels);
+     * in particular it must never zero-fill the rect, which would
+     * strand a black strip on the static marble border */
     memset(vbuf, 9, sizeof(vbuf));
     OUIL_Render(vbuf, 320, 200, test_pal);
     CHECK(vbuf[(OUIL_HUD_Y + 30) * 320 + OUIL_HUD_X + 30] == 9,
-          "no stale card pixels after clear");
+          "dismissed card rect left for engine repaint (no black fill)");
+    CHECK(OUIL_HUD_X + OUIL_HUD_W <= 304,
+          "HUD rect ends inside the inner viewport (border at x=304)");
+    memset(vbuf, 9, sizeof(vbuf));
+    OUIL_Render(vbuf, 320, 200, test_pal);
+    CHECK(vbuf[(OUIL_HUD_Y + 30) * 320 + OUIL_HUD_X + 30] == 9,
+          "no stale card pixels after dismiss");
 
     /* backtick: summon, repeat-safe, dismiss */
     reset_stub_game();

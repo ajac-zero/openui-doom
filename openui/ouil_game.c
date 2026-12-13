@@ -445,6 +445,7 @@ int OUIL_GameBuildEventCard(const ouil_game_event_t *ev,
 #include "p_local.h"
 #include "p_mobj.h"
 #include "p_tick.h"
+#include "r_draw.h"
 #include "r_main.h"
 #include "r_state.h"
 #include "st_stuff.h"
@@ -684,8 +685,15 @@ void OUIL_GameRefreshHUD(void) {
      * full ST_doRefresh (background, face, arms, ammo panel), so
      * the entire status bar is intact after the visor closes.
      * (st_firsttime itself is static to st_stuff.c; the refresh
-     * argument is the supported way to force the full refresh.) */
-    if (gamestate == GS_LEVEL) ST_Drawer(false, true);
+     * argument is the supported way to force the full refresh.)
+     * R_FillBackScreen also repaints the static marble border, so
+     * a dismissed IRIS card never leaves residue on the border at
+     * any screenblocks setting (the 3D viewport itself is fully
+     * repainted by the next R_RenderPlayerView). */
+    if (gamestate == GS_LEVEL) {
+        R_FillBackScreen();
+        ST_Drawer(false, true);
+    }
 }
 
 int OUIL_GameGetTracked(char *label_buf, size_t cap,

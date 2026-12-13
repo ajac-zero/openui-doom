@@ -61,10 +61,13 @@ void OUIL_PaintCompass(unsigned char *vbuf, int w, int h,
 #define OUIL_INSET_W 288
 #define OUIL_INSET_H 152
 
-/* IRIS corner HUD rect (top-right): 150x74 at (166,16) -- leaves the
- * center viewport, the weapon and the status bar (y=168..199) fully
- * unobstructed; the waypoint compass strip stays at y=2..13. */
-#define OUIL_HUD_X 166
+/* IRIS corner HUD rect (top-right): 150x74 at (152,16), ending at
+ * x=302 -- inside the inner 3D viewport (the static marble border
+ * starts at x=304), so dismissing a card can never strand black
+ * pixels on the border. Leaves the weapon and the status bar
+ * (y=168..199) fully unobstructed; the waypoint compass strip
+ * stays at y=2..13. */
+#define OUIL_HUD_X 152
 #define OUIL_HUD_Y 16
 #define OUIL_HUD_W 150
 #define OUIL_HUD_H 74
