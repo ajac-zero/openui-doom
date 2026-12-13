@@ -491,6 +491,81 @@ static void test_edit_merge(void) {
     ouil_free(o);
 }
 
+static void test_host_setters_and_game_actions(void) {
+    ouil_t *o = ouil_new();
+    char sbuf[64];
+    double v = 0;
+    int b, i, unknown = 0;
+
+    feed_str(o,
+        "$game_hp = 100\n"
+        "$game_map = \"E1M1\"\n"
+        "$game_has_shotgun = false\n"
+        "$note = \"keep\"\n"
+        "root = Stack([stats, editNote, equipB, trackB, amapB, closeB])\n"
+        "stats = Text(\"HP \" + $game_hp + \" \" + $game_map)\n"
+        "editNote = Button(\"EditNote\", @Set($note, \"edited\"))\n"
+        "equipB = Button(\"EquipSG\", @EquipWeapon(\"shotgun\"))\n"
+        "trackB = Button(\"TrackExit\", @TrackTarget(\"exit\"))\n"
+        "amapB = Button(\"Automap\", @ToggleAutomap())\n"
+        "closeB = Button(\"CloseVisor\", @CloseVisor())\n");
+    ouil_end_stream(o);
+    render(o);
+
+    /* host setters: "$name" and bare "name" both accepted */
+    ouil_state_set_number(o, "$game_hp", 37);
+    ouil_state_set_string(o, "game_map", "E1M2");
+    ouil_state_set_bool(o, "$game_has_shotgun", 1);
+    render(o);
+    CHECK(ouil_state_get_number(o, "$game_hp", &v) && v == 37,
+          "host setter number wins over declared default");
+    state_str(o, "$game_map", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "E1M2") == 0, "host setter string (bare name) sticks");
+    CHECK(ouil_state_kind(o, "$game_has_shotgun") == 1,
+          "host setter bool kind");
+    state_str(o, "$game_has_shotgun", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "true") == 0, "host setter bool value");
+    CHECK(contains(tree_of(o), "\"HP 37 E1M2\""),
+          "reactive render uses host-set $game_* values");
+
+    /* unrelated user-edited state is not clobbered by host setters */
+    b = find_button(o, "EditNote");
+    CHECK(b >= 0, "edit button present");
+    if (b >= 0) ouil_activate(o, b);
+    ouil_state_set_number(o, "$game_hp", 41);
+    state_str(o, "$note", sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "edited") == 0,
+          "host setter leaves user-edited $note alone");
+    CHECK(ouil_state_get_number(o, "$game_hp", &v) && v == 41,
+          "second host setter updates again");
+
+    /* game custom actions emit custom events (no unknown-function) */
+    b = find_button(o, "EquipSG");
+    CHECK(b >= 0 && ouil_activate(o, b) == 1, "@EquipWeapon button activates");
+    CHECK(ouil_last_event(o) &&
+          strstr(ouil_last_event(o), "custom\tEquipWeapon\tshotgun") != NULL,
+          "@EquipWeapon custom event with arg");
+    b = find_button(o, "TrackExit");
+    CHECK(b >= 0 && ouil_activate(o, b) == 1, "@TrackTarget button activates");
+    CHECK(ouil_last_event(o) &&
+          strstr(ouil_last_event(o), "custom\tTrackTarget\texit") != NULL,
+          "@TrackTarget custom event with arg");
+    b = find_button(o, "Automap");
+    CHECK(b >= 0 && ouil_activate(o, b) == 1, "@ToggleAutomap activates");
+    CHECK(ouil_last_event(o) &&
+          strstr(ouil_last_event(o), "custom\tToggleAutomap") != NULL,
+          "@ToggleAutomap custom event");
+    b = find_button(o, "CloseVisor");
+    CHECK(b >= 0 && ouil_activate(o, b) == 1, "@CloseVisor activates");
+    CHECK(ouil_last_event(o) &&
+          strstr(ouil_last_event(o), "custom\tCloseVisor") != NULL,
+          "@CloseVisor custom event");
+    for (i = 0; i < ouil_error_count(o); i++)
+        if (strstr(ouil_error_line(o, i), "unknown-function")) unknown = 1;
+    CHECK(!unknown, "game actions are known functions (no diagnostics)");
+    ouil_free(o);
+}
+
 static unsigned long frame_hash(const unsigned char *fb, int n) {
     unsigned long h = 5381;
     int i;
@@ -545,6 +620,7 @@ int main(void) {
     test_duplicates_and_pending();
     test_multiline_ternary();
     test_edit_merge();
+    test_host_setters_and_game_actions();
     test_rendered_frames();
     printf("checks=%d failures=%d\n", checks, failures);
     return failures > 200 ? 200 : failures;

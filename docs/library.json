@@ -2,7 +2,7 @@
   "id": "doomui",
   "version": "1.0.0",
   "root": "Stack",
-  "notes": "Native LibrarySpec subset implemented by openui/ouil.c. Prop order is positional, per the OpenUI prompt spec. Shared components follow the official fixture library (spec/fixtures/1.0/library.json); Header, TextContent, Separator, BarChart, Series and FormControl are documented extensions drawn from the reference react-ui library. Button gains the fixture library's fourth 'share' prop. One custom action is declared: CopyToClipboard.",
+  "notes": "Native LibrarySpec subset implemented by openui/ouil.c. Prop order is positional, per the OpenUI prompt spec. Shared components follow the official fixture library (spec/fixtures/1.0/library.json); Header, TextContent, Separator, BarChart, Series and FormControl are documented extensions drawn from the reference react-ui library. Button gains the fixture library's fourth 'share' prop. Custom actions declared: CopyToClipboard, plus the Milestone 2 game bridge actions EquipWeapon, TrackTarget, ToggleAutomap and CloseVisor (dispatched by the DOOM adapter to OUIL_GameExec; see openui/ouil_game.h). Live engine telemetry binds to $game_* state variables declared by the program.",
   "components": {
     "Stack":       {"signature": "Stack(children: any[], direction?: \"row\" | \"column\")"},
     "Card":        {"signature": "Card(title: string, children?: any[])"},
@@ -25,6 +25,10 @@
   },
   "functions": {},
   "actions": {
-    "CopyToClipboard": {"signature": "CopyToClipboard(text: string)", "description": "Host receives a custom event; the DOOM port logs it (no clipboard access)."}
+    "CopyToClipboard": {"signature": "CopyToClipboard(text: string)", "description": "Host receives a custom event; the DOOM port logs it (no clipboard access)."},
+    "EquipWeapon": {"signature": "EquipWeapon(weapon: \"fist\" | \"pistol\" | \"shotgun\" | \"chaingun\" | \"rocket\" | \"plasma\" | \"bfg\" | \"chainsaw\" | \"ssg\")", "description": "Host validates ownership and switches the player's pending weapon; success closes the visor."},
+    "TrackTarget": {"signature": "TrackTarget(target: \"exit\" | \"key\" | \"medkit\" | \"enemy\" | \"none\")", "description": "Sets the persistent HUD waypoint compass target; a non-none target closes the visor."},
+    "ToggleAutomap": {"signature": "ToggleAutomap()", "description": "Toggles the DOOM automap cleanly."},
+    "CloseVisor": {"signature": "CloseVisor()", "description": "Closes the visor and restores game input (status bar refreshed)."}
   }
 }

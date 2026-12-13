@@ -116,6 +116,7 @@ typedef struct {
     value_t deflt;       /* last evaluated declared default */
     int has_value;
     int user_touched;
+    int host_touched;    /* host setter wrote a live value */
     int def_completed;   /* default came from a completed statement */
     int def_seen;
 } state_entry_t;
@@ -2070,9 +2071,13 @@ static value_t eval_call(eval_ctx_t *ctx, expr_t *e, int value_pos) {
             return make_action(o, ctx, n, e);
         }
         if (is_builtin_fn(n)) return eval_builtin(ctx, e);
-        if (strcmp(n, "CopyToClipboard") == 0) {
-            /* the one custom action this library declares: the host
-             * receives it as an event (spec sections 2.5, 6.3) */
+        if (strcmp(n, "CopyToClipboard") == 0 ||
+            strcmp(n, "EquipWeapon") == 0 || strcmp(n, "TrackTarget") == 0 ||
+            strcmp(n, "ToggleAutomap") == 0 || strcmp(n, "CloseVisor") == 0) {
+            /* custom actions declared by this library: the host
+             * receives them as custom events (spec sections 2.5,
+             * 6.3); the DOOM adapter dispatches the game actions
+             * to OUIL_GameExec */
             if (ctx->default_mode) return ev_simple(o, V_NULL);
             return make_action(o, ctx, n, e);
         }
@@ -2329,7 +2334,7 @@ static void init_state_defaults(ouil_t *o) {
         value_free_tree(&e->deflt);
         e->deflt = value_copy_persistent(&dv);
         completed = st->completed || o->ended;
-        if (!e->user_touched &&
+        if (!e->user_touched && !e->host_touched &&
             (!e->def_seen || (!e->def_completed && completed))) {
             value_free_tree(&e->val);
             e->val = value_copy_persistent(&dv);
@@ -2627,6 +2632,47 @@ int ouil_state_get_number(const ouil_t *o, const char *name, double *out) {
     if (!e || !out) return 0;
     *out = to_number(e->has_value ? &e->val : &e->deflt);
     return 1;
+}
+
+/* Host setters (ouil.h): write one live $variable. The value is
+ * copied persistently; the entry is marked host_touched so the
+ * declared-default pass never clobbers it, while user_touched and
+ * every unrelated entry are left exactly as they were. */
+static void host_set_value(ouil_t *o, const char *name, value_t *v) {
+    char buf[96];
+    state_entry_t *e;
+    if (!o || !name || !*name) return;
+    if (name[0] != '$') {
+        snprintf(buf, sizeof(buf), "$%s", name);
+        name = buf;
+    }
+    store_set(o, name, v, 0, 0);
+    e = store_find(o, name, 0);
+    if (e) e->host_touched = 1;
+}
+
+void ouil_state_set_number(ouil_t *o, const char *name, double val) {
+    value_t v;
+    memset(&v, 0, sizeof(v));
+    v.kind = V_NUM;
+    v.num = val;
+    host_set_value(o, name, &v);
+}
+
+void ouil_state_set_string(ouil_t *o, const char *name, const char *val) {
+    value_t v;
+    memset(&v, 0, sizeof(v));
+    v.kind = V_STR;
+    v.str = (char *)(val ? val : "");
+    host_set_value(o, name, &v);
+}
+
+void ouil_state_set_bool(ouil_t *o, const char *name, int val) {
+    value_t v;
+    memset(&v, 0, sizeof(v));
+    v.kind = V_BOOL;
+    v.boolean = val ? 1 : 0;
+    host_set_value(o, name, &v);
 }
 
 /* ------------------------------------------------------------------ */

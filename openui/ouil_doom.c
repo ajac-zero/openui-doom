@@ -12,11 +12,22 @@
  *   -openui <file>        offline timed replay of a program file
  *                         (labelled REPLAY on screen, never as live)
  *   -openui-live          nonblocking stdin/pipe as the live stream
+ *   -openui-stdin         alias for -openui-live
  *   -openui-rate <n>      replay bytes per tic (default 24)
  *   -openui-shot <dir>    write PPM frames for the auto script
  *   -openui-auto          deterministic demo+evidence script
+ *   -openui-telemetry-out <path>
+ *                         JSON gameplay snapshot written on visor
+ *                         open and once at in-level startup
  *   -openui-quit-after <s> quit after s seconds (auto runs / CI)
  * Toggle key: grave (`~) or F9.
+ *
+ * Milestone 2: the visor renders inset at (16,10,288,152) over the
+ * live 3D view (the DOOM status bar stays fully visible), live
+ * $game_* telemetry syncs from OUIL_GameSample, custom actions
+ * (@EquipWeapon/@TrackTarget/@ToggleAutomap/@CloseVisor) dispatch
+ * to OUIL_GameExec, and a waypoint compass strip persists at 35fps
+ * while the visor is closed.
  */
 #include "ouil_doom.h"
 
@@ -32,6 +43,7 @@
 /* defined once in ouil_render.c (public-domain font8x8_basic.h) */
 extern char font8x8_basic[128][8];
 #include "ouil.h"
+#include "ouil_game.h"
 
 extern void I_Quit(void);
 
@@ -49,8 +61,11 @@ static char shot_dir[512];
 static int quit_after_tics = -1;
 static int last_event_seen;
 
-static unsigned char frame_idx[320 * 200];
+static unsigned char inset_idx[OUIL_INSET_W * OUIL_INSET_H];
 static unsigned char render_lut[256];
+static unsigned char dark_lut[256];
+static char telemetry_path[512];
+static int telemetry_startup_done;
 static unsigned char last_palette[256 * 4];
 static int lut_valid;
 static int ever_opened;
@@ -102,14 +117,150 @@ static void release_game_owned(void) {
     if (any_btn) OUIL_ReleaseGameMouse();
 }
 
+static void set_open(int on);
+
+/* Compact JSON snapshot of ouil_game_state_t for the LLM bridge
+ * (scripts/ask.sh reads this file). Written when the visor opens
+ * and once at in-level startup. Labels are plain ASCII names. */
+static void write_telemetry(void) {
+    ouil_game_state_t st;
+    FILE *f;
+    if (!telemetry_path[0] || !O) return;
+    memset(&st, 0, sizeof(st));
+    OUIL_GameSample(&st);
+    f = fopen(telemetry_path, "w");
+    if (!f) {
+        fprintf(stderr, "[openui] telemetry: cannot open %s\n",
+                telemetry_path);
+        return;
+    }
+    fprintf(f,
+        "{\"in_level\":%d,\"doom1\":%d,\"episode\":%d,\"map\":%d,"
+        "\"health\":%d,\"armor\":%d,\"ready_weapon\":%d,"
+        "\"weapons_owned\":%d,"
+        "\"ammo\":[%d,%d,%d,%d],\"maxammo\":[%d,%d,%d,%d],"
+        "\"cards\":[%d,%d,%d,%d,%d,%d],"
+        "\"kills\":%d,\"total_kills\":%d,\"enemies_alive\":%d,"
+        "\"exit\":{\"found\":%d,\"dist\":%d,\"bearing_deg\":%d},"
+        "\"nearest_key\":{\"found\":%d,\"dist\":%d,\"bearing_deg\":%d,"
+        "\"label\":\"%s\"},"
+        "\"nearest_medkit\":{\"found\":%d,\"dist\":%d,\"bearing_deg\":%d},"
+        "\"nearest_enemy\":{\"found\":%d,\"dist\":%d,\"bearing_deg\":%d}}\n",
+        st.in_level, st.doom1, st.episode, st.map, st.health, st.armor,
+        st.ready_weapon, st.weapons_owned,
+        st.ammo[0], st.ammo[1], st.ammo[2], st.ammo[3],
+        st.maxammo[0], st.maxammo[1], st.maxammo[2], st.maxammo[3],
+        st.cards[0], st.cards[1], st.cards[2], st.cards[3], st.cards[4],
+        st.cards[5], st.kills, st.total_kills, st.enemies_alive,
+        st.exit_target.found, st.exit_target.dist,
+        st.exit_target.bearing_deg,
+        st.nearest_key.found, st.nearest_key.dist,
+        st.nearest_key.bearing_deg,
+        st.nearest_key.label[0] ? st.nearest_key.label : "",
+        st.nearest_medkit.found, st.nearest_medkit.dist,
+        st.nearest_medkit.bearing_deg,
+        st.nearest_enemy.found, st.nearest_enemy.dist,
+        st.nearest_enemy.bearing_deg);
+    fclose(f);
+    fprintf(stderr, "[openui] telemetry: %s\n", telemetry_path);
+}
+
+/* Sync live engine telemetry into $game_* state (host setters). */
+static const char *game_weapon_names[9] = {
+    "FIST", "PISTOL", "SHOTGUN", "CHAINGUN", "ROCKET",
+    "PLASMA", "BFG", "CHAINSAW", "SSG"
+};
+
+static void sync_game_state(void) {
+    ouil_game_state_t st;
+    char mapname[16];
+    char tracked[32];
+    int dist = 0, bearing = 0;
+    if (!O) return;
+    if (!OUIL_GameSample(&st) || !st.in_level) {
+        telemetry_startup_done = 0;
+        return;
+    }
+    if (st.doom1) snprintf(mapname, sizeof(mapname), "E%dM%d",
+                            st.episode, st.map);
+    else snprintf(mapname, sizeof(mapname), "MAP%02d", st.map);
+    tracked[0] = 0;
+    if (!OUIL_GameGetTracked(tracked, sizeof(tracked), &dist, &bearing))
+        tracked[0] = 0;
+    ouil_state_set_number(O, "$game_hp", st.health);
+    ouil_state_set_number(O, "$game_armor", st.armor);
+    ouil_state_set_string(O, "$game_map", mapname);
+    ouil_state_set_string(O, "$game_weapon",
+        (st.ready_weapon >= 0 && st.ready_weapon < 9)
+            ? game_weapon_names[st.ready_weapon] : "FIST");
+    ouil_state_set_number(O, "$game_bullets", st.ammo[0]);
+    ouil_state_set_number(O, "$game_shells", st.ammo[1]);
+    ouil_state_set_number(O, "$game_cells", st.ammo[2]);
+    ouil_state_set_number(O, "$game_rockets", st.ammo[3]);
+    ouil_state_set_number(O, "$game_kills", st.kills);
+    ouil_state_set_number(O, "$game_total_kills", st.total_kills);
+    ouil_state_set_number(O, "$game_enemies", st.enemies_alive);
+    ouil_state_set_bool(O, "$game_has_shotgun",
+                        (st.weapons_owned & (1 << 2)) != 0);
+    ouil_state_set_bool(O, "$game_has_chaingun",
+                        (st.weapons_owned & (1 << 3)) != 0);
+    ouil_state_set_string(O, "$game_nearest_key",
+        st.nearest_key.found ? st.nearest_key.label : "");
+    ouil_state_set_number(O, "$game_key_dist",
+        st.nearest_key.found ? st.nearest_key.dist : 0);
+    ouil_state_set_number(O, "$game_medkit_dist",
+        st.nearest_medkit.found ? st.nearest_medkit.dist : 0);
+    ouil_state_set_number(O, "$game_exit_dist",
+        st.exit_target.found ? st.exit_target.dist : 0);
+    ouil_state_set_number(O, "$game_enemy_dist",
+        st.nearest_enemy.found ? st.nearest_enemy.dist : 0);
+    ouil_state_set_string(O, "$game_tracked", tracked);
+    if (!telemetry_startup_done) {
+        telemetry_startup_done = 1;
+        write_telemetry();
+    }
+}
+
+/* Drain host events: log them, dispatch custom game actions to
+ * OUIL_GameExec, and close the visor cleanly when a weapon equip
+ * succeeds, a non-"none" target is tracked, or CloseVisor runs —
+ * so the player immediately sees the switch / live compass. */
+static int draining_events;
+
 static void log_new_events(void) {
-    int n = ouil_event_count(O);
+    int n, close_visor = 0;
+    if (!O || draining_events) return;
+    draining_events = 1;
+    n = ouil_event_count(O);
     while (last_event_seen < n) {
-        fprintf(stderr, "[openui] event: %s\n",
-                ouil_event_line(O, last_event_seen));
+        char buf[1024];
+        const char *line = ouil_event_line(O, last_event_seen);
+        fprintf(stderr, "[openui] event: %s\n", line ? line : "");
+        if (line && strncmp(line, "custom\t", 7) == 0) {
+            char *action, *arg, *tab;
+            snprintf(buf, sizeof(buf), "%s", line);
+            action = buf + 7;
+            tab = strchr(action, '\t');
+            if (tab) { *tab = 0; arg = tab + 1; }
+            else arg = (char *)"";
+            {
+                int ret = OUIL_GameExec(action, arg);
+                fprintf(stderr, "[openui] game exec: %s(%s) -> %d\n",
+                        action, arg, ret);
+                if (ret == 2 || strcmp(action, "CloseVisor") == 0)
+                    close_visor = 1;
+                else if (ret == 1 && strcmp(action, "EquipWeapon") == 0)
+                    close_visor = 1;
+                else if (ret == 1 && strcmp(action, "TrackTarget") == 0 &&
+                         strcmp(arg, "none") != 0)
+                    close_visor = 1;
+            }
+        }
         last_event_seen++;
     }
     if (last_event_seen > n) last_event_seen = n;
+    draining_events = 0;
+    if (close_visor) set_open(0);
 }
 
 static int param_int(const char *name, int deflt) {
@@ -124,14 +275,17 @@ static const char *param_str(const char *name) {
     return NULL;
 }
 
-static void set_open(int on);
-
 void OUIL_Init(void) {
     int p;
     O = ouil_new();
     if (!O) return;
 
-    live_mode = M_CheckParm("-openui-live") > 0;
+    live_mode = M_CheckParm("-openui-live") > 0 ||
+                M_CheckParm("-openui-stdin") > 0;
+    {
+        const char *tp = param_str("-openui-telemetry-out");
+        if (tp) snprintf(telemetry_path, sizeof(telemetry_path), "%s", tp);
+    }
     p = M_CheckParmWithArgs("-openui", 1);
     if (p > 0 && p + 1 < myargc) {
         const char *path = myargv[p + 1];
@@ -175,7 +329,8 @@ void OUIL_Init(void) {
     else ouil_set_mode(O, "LIVE");
 
     if (auto_mode) {
-        set_open(1);
+        /* the auto script opens the visor itself after the
+         * gameplay capture (see auto_script) */
         if (replay_mode) replay_rate = 12;
     }
     fprintf(stderr, "[openui] ready (toggle `~` or F9)%s%s\n",
@@ -187,10 +342,18 @@ int OUIL_IsOpen(void) { return open_flag; }
 
 static void set_open(int on) {
     if (on == open_flag) return;
-    if (on) { release_game_owned(); ever_opened = 1; }
+    if (on) {
+        release_game_owned();
+        ever_opened = 1;
+        sync_game_state();
+        write_telemetry();
+    }
     open_flag = on;
-    if (!on) just_closed = 1;
-    fprintf(stderr, "[openui] %s\n", on ? "overlay open" : "overlay closed, game input restored");
+    if (!on) {
+        just_closed = 1;
+        OUIL_GameRefreshHUD();
+    }
+    fprintf(stderr, "[openui] %s\n", on ? "visor open" : "visor closed, game input restored");
     if (!on) log_new_events();
 }
 
@@ -268,9 +431,14 @@ int OUIL_HandleMouseButton(int button, int down, int mx, int my,
         if (!down) return 1; /* stray release: game never saw the press */
         btn_state[button] = KS_SUPPRESSED; /* overlay owns it now */
         if (button == SDL_BUTTON_LEFT && win_w > 0 && win_h > 0) {
-            fx = mx * 320 / win_w;
-            fy = my * 200 / win_h;
-            hit = ouil_hit(O, fx, fy);
+            /* window -> 320x200 framebuffer -> inset-local coords */
+            fx = mx * 320 / win_w - OUIL_INSET_X;
+            fy = my * 200 / win_h - OUIL_INSET_Y;
+            if (fx >= 0 && fx < OUIL_INSET_W &&
+                fy >= 0 && fy < OUIL_INSET_H)
+                hit = ouil_hit(O, fx, fy);
+            else
+                hit = -1;
             if (hit >= 0) {
                 ouil_activate(O, hit);
                 log_new_events();
@@ -395,6 +563,12 @@ static int capture_done(const char *stage) {
 
 static int auto_stage;
 static int auto_quit_tic;
+static int auto_mark_tic;
+
+static int game_in_level(void) {
+    ouil_game_state_t st;
+    return OUIL_GameSample(&st) && st.in_level;
+}
 
 static void auto_script(void) {
     int b;
@@ -405,92 +579,111 @@ static void auto_script(void) {
         return;
     }
     /* Each stage waits for its presented-frame capture before the
-     * next action; the replay is never force-fed to fake streaming. */
+     * next action; the replay is never force-fed to fake streaming.
+     * Captures (build/shots/):
+     *   01-gameplay          live 3D frame + first-open hint
+     *   02-visor-streaming   inset visor mid-stream over the 3D world
+     *   03-visor-brief       complete Tactical Brief (live $game_*)
+     *   04-visor-loadout     Loadout tab with weapon buttons
+     *   05-compass-hud       visor closed after equip + track:
+     *                        live waypoint compass over gameplay     */
     switch (auto_stage) {
-        case 0: /* let it stream visibly, then capture the partial frame */
-            if (tic_count >= 60) {
-                queue_capture("01-streaming", 0);
+        case 0: /* gameplay first, visor still closed: wait until
+                 * actually in a level (demo.sh auto uses -warp 1 1;
+                 * never capture the title screen) */
+            if (tic_count >= 60 && game_in_level()) {
+                queue_capture("01-gameplay", 2);
                 auto_stage = 1;
             }
             break;
         case 1:
-            if (capture_done("01-streaming")) auto_stage = 2;
+            if (capture_done("01-gameplay")) {
+                set_open(1);
+                auto_mark_tic = tic_count;
+                auto_stage = 2;
+            }
             break;
-        case 2: /* natural replay completion only (pump_replay) */
-            if (!replay_data || replay_pos >= replay_len) {
-                queue_capture("02-full", 0);
+        case 2: /* mid-stream inset visor: capture only once the
+                 * stream has delivered the root, header line and
+                 * tab buttons (real partial components rendering
+                 * over live 3D), not the bare "waiting" frame */
+            if (replay_data && replay_pos >= 1500 &&
+                replay_pos < replay_len &&
+                ouil_interactive_count(O) >= 3) {
+                queue_capture("02-visor-streaming", 0);
+                auto_stage = 3;
+            } else if (!replay_data || replay_pos >= replay_len) {
+                queue_capture("02-visor-streaming", 0);
                 auto_stage = 3;
             }
             break;
         case 3:
-            if (capture_done("02-full")) {
-                b = find_label("+Y1000 food");
-                if (b >= 0) ouil_activate(O, b);
-                b = find_label("+Y1000 food");
-                if (b >= 0) ouil_activate(O, b);
-                log_new_events();
-                auto_stage = 4;
+            if (capture_done("02-visor-streaming")) auto_stage = 4;
+            break;
+        case 4: /* natural replay completion only (pump_replay) */
+            if (!replay_data || replay_pos >= replay_len) {
+                queue_capture("03-visor-brief", 1);
+                auto_stage = 5;
             }
             break;
-        case 4:
-            queue_capture("03-after-food-x2", 0);
-            auto_stage = 5;
-            break;
         case 5:
-            if (capture_done("03-after-food-x2")) {
-                b = find_label("area");
-                if (b >= 0) ouil_activate(O, b);
-                b = find_label("Sunday");
+            if (capture_done("03-visor-brief")) {
+                b = find_label("LOADOUT");
                 if (b >= 0) ouil_activate(O, b);
                 log_new_events();
                 auto_stage = 6;
             }
             break;
         case 6:
-            queue_capture("04-sunday-shinjuku", 0);
+            queue_capture("04-visor-loadout", 1);
             auto_stage = 7;
             break;
         case 7:
-            if (capture_done("04-sunday-shinjuku")) {
-                b = find_label("note");
-                if (b >= 0) {
-                    ouil_activate(O, b);
-                    ouil_key(O, OUIL_KEY_CHAR, 'r');
-                    ouil_key(O, OUIL_KEY_CHAR, 'a');
-                    ouil_key(O, OUIL_KEY_CHAR, 'm');
-                    ouil_key(O, OUIL_KEY_CHAR, 'e');
-                    ouil_key(O, OUIL_KEY_CHAR, 'n');
-                }
+            if (capture_done("04-visor-loadout")) {
+                /* PISTOL is owned from spawn: equip succeeds,
+                 * the dispatch closes the visor (stage 8). */
+                b = find_label("PISTOL");
+                if (b >= 0) ouil_activate(O, b);
+                log_new_events();
+                auto_mark_tic = tic_count;
                 auto_stage = 8;
             }
             break;
-        case 8:
-            queue_capture("05-note-typed", 0);
-            auto_stage = 9;
+        case 8: /* visor closed by the equip dispatch */
+            if (!OUIL_IsOpen() && tic_count >= auto_mark_tic + 10) {
+                set_open(1); /* reopen to pick the tracked target */
+                auto_mark_tic = tic_count;
+                auto_stage = 9;
+            }
             break;
         case 9:
-            if (capture_done("05-note-typed")) {
-                b = find_label("Book this plan");
+            if (tic_count >= auto_mark_tic + 5) {
+                b = find_label("NAV");
                 if (b >= 0) ouil_activate(O, b);
                 log_new_events();
+                auto_mark_tic = tic_count;
                 auto_stage = 10;
             }
             break;
         case 10:
-            queue_capture("06-booked", 0);
-            auto_stage = 11;
+            if (tic_count >= auto_mark_tic + 5) {
+                b = find_label("EXIT");
+                if (b >= 0) ouil_activate(O, b);
+                log_new_events();
+                auto_mark_tic = tic_count;
+                auto_stage = 11;
+            }
             break;
-        case 11:
-            if (capture_done("06-booked")) {
-                set_open(0);
-                /* wait a few presented frames past the close-clear
-                 * so the capture is a real restored game frame */
-                queue_capture("07-game-restored", 3);
+        case 11: /* closed by the track dispatch; compass is live */
+            if (!OUIL_IsOpen() && tic_count >= auto_mark_tic + 5) {
+                /* wait past the close-clear so the capture is a
+                 * real gameplay frame with the compass strip */
+                queue_capture("05-compass-hud", 4);
                 auto_stage = 12;
             }
             break;
         case 12:
-            if (capture_done("07-game-restored")) {
+            if (capture_done("05-compass-hud")) {
                 auto_quit_tic = tic_count + 20;
                 auto_stage = 13;
             }
@@ -511,6 +704,10 @@ void OUIL_Pump(void) {
     tic_count++;
     if (live_mode) pump_live();
     else if (replay_mode) pump_replay();
+    /* live $game_* telemetry: fresh every few tics (OUIL_GameSample
+     * itself caches the scan; the compass samples on demand) */
+    if (tic_count % 3 == 0) sync_game_state();
+    log_new_events();
     auto_script();
     if (quit_after_tics > 0 && tic_count >= quit_after_tics) {
         fprintf(stderr, "[openui] quit-after reached\n");
@@ -535,8 +732,71 @@ static void ensure_lut(const unsigned char *pal) {
         }
         render_lut[c] = (unsigned char)bestp;
     }
+    /* darkened copy of the current PLAYPAL for the 3D margin
+     * outside the visor (index -> nearest darkened entry) */
+    for (c = 0; c < 256; c++) {
+        long best = 1L << 60;
+        int bestp = 0;
+        for (p = 0; p < 256; p++) {
+            long dr = (long)(pal[c * 4 + 0] * 55 / 100) - pal[p * 4 + 0];
+            long dg = (long)(pal[c * 4 + 1] * 55 / 100) - pal[p * 4 + 1];
+            long db = (long)(pal[c * 4 + 2] * 55 / 100) - pal[p * 4 + 2];
+            long d = dr * dr + dg * dg + db * db;
+            if (d < best) { best = d; bestp = p; }
+        }
+        dark_lut[c] = (unsigned char)bestp;
+    }
     memcpy(last_palette, pal, 256 * 4);
     lut_valid = 1;
+}
+
+static void vbuf_px(unsigned char *vbuf, int w, int h, int x, int y,
+                    unsigned char col) {
+    if (x < 0 || y < 0 || x >= w || y >= h) return;
+    vbuf[y * w + x] = col;
+}
+
+/* Industrial visor frame: 1px near-black outer bevel, 1px amber
+ * border on the inset edge, steel inner hairline, and short
+ * corner brackets. */
+static void draw_visor_frame(unsigned char *vbuf, int w, int h) {
+    int x0 = OUIL_INSET_X, y0 = OUIL_INSET_Y;
+    int x1 = x0 + OUIL_INSET_W - 1, y1 = y0 + OUIL_INSET_H - 1;
+    unsigned char black = render_lut[OUIL_P_BLACK];
+    unsigned char amber = render_lut[OUIL_P_PINK];
+    unsigned char gold = render_lut[OUIL_P_GOLD];
+    unsigned char steel = render_lut[OUIL_P_BORDER];
+    int i;
+    for (i = x0 - 1; i <= x1 + 1; i++) {
+        vbuf_px(vbuf, w, h, i, y0 - 1, black);
+        vbuf_px(vbuf, w, h, i, y1 + 1, black);
+    }
+    for (i = y0 - 1; i <= y1 + 1; i++) {
+        vbuf_px(vbuf, w, h, x0 - 1, i, black);
+        vbuf_px(vbuf, w, h, x1 + 1, i, black);
+    }
+    for (i = x0; i <= x1; i++) {
+        vbuf_px(vbuf, w, h, i, y0, amber);
+        vbuf_px(vbuf, w, h, i, y1, amber);
+        vbuf_px(vbuf, w, h, i, y0 + 1, steel);
+        vbuf_px(vbuf, w, h, i, y1 - 1, steel);
+    }
+    for (i = y0; i <= y1; i++) {
+        vbuf_px(vbuf, w, h, x0, i, amber);
+        vbuf_px(vbuf, w, h, x1, i, amber);
+        vbuf_px(vbuf, w, h, x0 + 1, i, steel);
+        vbuf_px(vbuf, w, h, x1 - 1, i, steel);
+    }
+    for (i = 0; i < 10; i++) {
+        vbuf_px(vbuf, w, h, x0 + i, y0, gold);
+        vbuf_px(vbuf, w, h, x1 - i, y0, gold);
+        vbuf_px(vbuf, w, h, x0 + i, y1, gold);
+        vbuf_px(vbuf, w, h, x1 - i, y1, gold);
+        vbuf_px(vbuf, w, h, x0, y0 + i, gold);
+        vbuf_px(vbuf, w, h, x1, y0 + i, gold);
+        vbuf_px(vbuf, w, h, x0, y1 - i, gold);
+        vbuf_px(vbuf, w, h, x1, y1 - i, gold);
+    }
 }
 
 void OUIL_Render(unsigned char *vbuf, int w, int h,
@@ -547,9 +807,22 @@ void OUIL_Render(unsigned char *vbuf, int w, int h,
     ensure_lut(pal);
 
     if (w == 320 && h == 200) {
-        ouil_render(O, frame_idx, w, h);
-        for (i = 0; i < w * h; i++)
-            vbuf[i] = render_lut[frame_idx[i]];
+        int x, y;
+        ouil_render(O, inset_idx, OUIL_INSET_W, OUIL_INSET_H);
+        /* darken the live 3D margin outside the visor (status bar
+         * at y>=168 stays 100% untouched) */
+        for (y = 0; y < OUIL_INSET_Y + OUIL_INSET_H + 1; y++) {
+            for (x = 0; x < OUIL_INSET_X; x++)
+                vbuf[y * w + x] = dark_lut[vbuf[y * w + x]];
+            for (x = OUIL_INSET_X + OUIL_INSET_W + 1; x < w; x++)
+                vbuf[y * w + x] = dark_lut[vbuf[y * w + x]];
+        }
+        for (y = 0; y < OUIL_INSET_H; y++)
+            for (x = 0; x < OUIL_INSET_W; x++)
+                vbuf[(OUIL_INSET_Y + y) * w + (OUIL_INSET_X + x)] =
+                    render_lut[inset_idx[y * OUIL_INSET_W + x]];
+        draw_visor_frame(vbuf, w, h);
+        (void)i;
     } else {
         /* generic size: render small into scratch then nearest-copy */
         unsigned char small[320 * 200];
@@ -562,16 +835,26 @@ void OUIL_Render(unsigned char *vbuf, int w, int h,
     }
 }
 
-/* Called by the framebuffer hook when the overlay is closed during
- * the auto script so the restored-game frame can be captured. */
 /* Called from I_FinishUpdate while closed: on the first frame
- * after closing, clear the whole buffer once. The game repaints its
- * view on the next frames, but border strips it does not redraw
- * every frame would otherwise keep stale overlay pixels. */
+ * after closing, clear the view area once so no stale visor pixels
+ * survive (the game repaints its view on the next frames, but
+ * border strips it does not redraw every frame would otherwise
+ * keep stale overlay pixels).
+ *
+ * Rows y>=168 (the 32px DOOM status bar) are NEVER cleared here:
+ * this runs after D_Display() already drew the status bar, and
+ * the status bar only diff-redraws changed numbers on later
+ * frames, so clearing it would blank its background/face/arms
+ * panel. The inset visor only paints y=10..162, so clearing
+ * y<168 covers every pixel it touched. */
+#define OUIL_STATUS_BAR_Y 168
 void OUIL_PostCloseClear(unsigned char *vbuf, int w, int h) {
+    int rows, y;
     if (!just_closed || !vbuf) return;
     just_closed = 0;
-    memset(vbuf, 0, (size_t)w * (size_t)h);
+    rows = h < OUIL_STATUS_BAR_Y ? h : OUIL_STATUS_BAR_Y;
+    for (y = 0; y < rows; y++)
+        memset(vbuf + (size_t)y * (size_t)w, 0, (size_t)w);
 }
 
 /* Fulfil queued captures from the actual framebuffer after
@@ -625,4 +908,52 @@ void OUIL_PaintHint(unsigned char *vbuf, int w, int h,
             }
         }
     }
+}
+
+static void compass_text(unsigned char *vbuf, int w, int h, int x, int y,
+                         const char *s, unsigned char col) {
+    int i, gx, gy;
+    for (i = 0; s[i]; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch >= 128) ch = '?';
+        for (gy = 0; gy < 8; gy++) {
+            unsigned char bits = (unsigned char)font8x8_basic[ch][gy];
+            for (gx = 0; gx < 8; gx++) {
+                if ((bits >> gx) & 1)
+                    vbuf_px(vbuf, w, h, x + i * 8 + gx, y + gy, col);
+            }
+        }
+    }
+}
+
+/* Persistent waypoint compass (visor closed): compact diegetic
+ * strip at top-center, e.g. [ WAYPOINT: EXIT  48m  >>> ], with
+ * the arrow updating live from the tracked bearing. Called every
+ * presented frame from I_FinishUpdate. */
+void OUIL_PaintCompass(unsigned char *vbuf, int w, int h,
+                       const void *palette_rgba) {
+    char label[24], prefix[64], suffix[32];
+    int dist = 0, bearing = 0, tw, x, xx, yy;
+    const char *arrow;
+    unsigned char bg, gold, green;
+    if (!O || open_flag || !vbuf || !palette_rgba || w != 320 || h != 200)
+        return;
+    if (!OUIL_GameGetTracked(label, sizeof(label), &dist, &bearing))
+        return;
+    ensure_lut((const unsigned char *)palette_rgba);
+    arrow = OUIL_GameCompassArrow(bearing);
+    snprintf(prefix, sizeof(prefix), "[ WAYPOINT: %s  %dm  ", label, dist);
+    snprintf(suffix, sizeof(suffix), "%s ]", arrow);
+    tw = (int)(strlen(prefix) + strlen(suffix)) * 8;
+    x = (w - tw) / 2;
+    bg = render_lut[OUIL_P_BLACK];
+    gold = render_lut[OUIL_P_GOLD];
+    green = render_lut[OUIL_P_GREEN];
+    for (yy = 2; yy < 14; yy++)
+        for (xx = x - 5; xx < x + tw + 5; xx++)
+            vbuf_px(vbuf, w, h, xx, yy, bg);
+    compass_text(vbuf, w, h, x, 4, prefix, gold);
+    compass_text(vbuf, w, h, x + (int)strlen(prefix) * 8, 4, arrow, green);
+    compass_text(vbuf, w, h, x + (int)(strlen(prefix) + strlen(arrow)) * 8,
+                 4, " ]", gold);
 }

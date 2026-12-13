@@ -12,9 +12,11 @@ overlay, no commercial assets.
 ## Quick start (M1 macOS)
 
 ```sh
-scripts/demo.sh          # build (pinned deps) + interactive replay demo
+scripts/demo.sh          # build (pinned deps) + interactive Tactical Visor replay
+scripts/demo.sh tokyo    # the original Tokyo weekend replay demo
 scripts/demo.sh auto     # headless evidence run -> build/shots/*.ppm
-cat demo/tokyo.openui | scripts/demo.sh live
+cat demo/tactical.openui | scripts/demo.sh live
+scripts/ask.sh "get me to safety" | scripts/demo.sh live   # LLM bridge (needs API key env)
 scripts/test.sh          # core tests + official conformance fixtures
 ```
 
@@ -23,21 +25,30 @@ Python 3 (fixture runner), and network access for the pinned fetches
 in `scripts/fetch-deps.sh`. Everything else is fetched into `build/`
 (gitignored); nothing is installed system-wide.
 
-In the demo: press `` ` `` (grave) or F9 to toggle the overlay.
+In the demo: press `` ` `` (grave) or F9 to toggle the visor.
 Arrows + Enter drive every control; typing edits the focused text
-field; Esc/`` ` `` closes and returns input to the game. The Tokyo
-program streams in live (badge reads `REPLAY` — it is an offline
-timed replay, fed at `-openui-rate` bytes/tic), and its buttons,
-select, budget chart, and text field all change real client state.
+field; Esc/`` ` `` closes and returns input to the game. The
+Tactical Visor (Milestone 2) renders inset over the live 3D view
+with the DOOM status bar always visible, binds to live `$game_*`
+telemetry (HP, armor, ammo, kills, nearest key/exit/medkit), and
+its `@EquipWeapon`/`@TrackTarget` buttons act on the real game —
+a successful equip or target pick closes the visor, and a tracked
+target keeps a live waypoint compass strip on the HUD at 35fps.
+Programs stream in as an offline timed replay (badge reads
+`REPLAY`, fed at `-openui-rate` bytes/tic); `demo/tokyo.openui`
+remains selectable via `scripts/demo.sh tokyo`.
 
 ## Layout
 
 - `openui/` — the client: parser/evaluator (`ouil.c`), layout and
   palette painter (`ouil_render.c`), public-domain 8×8 font
-  (`font8x8_basic.h`), DOOM adapter (`ouil_doom.c`).
-- `patches/chocolate-hooks.patch` — the 119-line hook set applied to
+  (`font8x8_basic.h`), DOOM adapter (`ouil_doom.c`), and the engine
+  telemetry/action bridge (`ouil_game.h`/`.c`, compiled in the
+  `doom` library).
+- `patches/chocolate-hooks.patch` — the hook set applied to
   pinned Chocolate Doom 3.1.1 at build time (see `docs/DESIGN.md`).
-- `demo/tokyo.openui` — the Tokyo weekend program.
+- `demo/tactical.openui` — the Tactical Visor program (default);
+  `demo/tokyo.openui` — the Tokyo weekend program.
 - `tests/` — unit suite (parser chunks, malformed/oversized input,
   actions, rendered frames) and the official-fixture runner.
 - `docs/` — design/subset honesty notes, the LibrarySpec, licences.
