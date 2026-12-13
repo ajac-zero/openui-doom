@@ -1,0 +1,39 @@
+// Tokyo weekend -- offline replay demo for the OpenUI DOOM port.
+// This file is streamed to the in-engine client a chunk at a time
+// (toggle with `~`, arrows + enter drive every control below).
+root = Stack([header, dayPicker, planCard, budgetCard, noteCard, bookBtn])
+header = Header("Tokyo Weekend", "Fri-Sun - streamed by OpenUI Lang")
+dayPicker = Stack([satBtn, sunBtn], "row")
+satBtn = Button("Saturday", @Set($day, "sat"), "primary")
+sunBtn = Button("Sunday", @Set($day, "sun"), "primary")
+$day = "sat"
+$area = "Asakusa"
+$stay = 17000
+$food = 21000
+$transit = 2400
+$fun = 9000
+$budget = 60000
+$note = ""
+planCard = Card(dayTitle, [planLines, areaLine, areaPicker])
+dayTitle = $day == "sat" ? "Sat - old Tokyo" : "Sun - west side"
+planLines = Text(planText)
+planText = $day == "sat" ? "09:00 Senso-ji temple grounds\n11:00 Nakamise snack walk\n13:00 Ueno museum + park\n18:00 Akihabara arcades" : "10:00 Meiji shrine forest\n12:00 Harajuku side streets\n15:00 TeamLab-style art hall\n19:00 Ramen alley dinner"
+areaLine = Text("Base camp: " + $area + "  (change it below)")
+areaPicker = Select("area", [SelectItem("Asakusa", "Asakusa"), SelectItem("Shinjuku", "Shinjuku"), SelectItem("Ikebukuro", "Ikebukuro")], $area)
+budgetCard = Card("Budget", [chart, totals, logRow, statusTag])
+chart = BarChart(["Stay", "Food", "Transit", "Fun"], [planSeries, spentSeries])
+planSeries = Series("Plan", [20000, 24000, 4000, 12000])
+spentSeries = Series("Spent", [$stay, $food, $transit, $fun])
+totals = Stack([mSpent, mLeft], "row")
+mSpent = Metric("Spent", spentTotal)
+mLeft = Metric("Left", budgetLeft)
+spentTotal = $stay + $food + $transit + $fun
+budgetLeft = $budget - spentTotal
+logRow = Stack([logFood, logFun], "row")
+logFood = Button("+Y1000 food", @Set($food, $food + 1000))
+logFun = Button("+Y1000 fun", @Set($fun, $fun + 1000))
+statusTag = budgetLeft >= 0 ? Tag("Under budget", "green") : Tag("Over budget", "red")
+noteCard = Card("Trip notes", [noteField, noteEcho])
+noteField = Input("note", "type a reminder...", $note)
+noteEcho = Text($note == "" ? "No note yet - focus the field and type." : "Note: " + $note)
+bookBtn = Button("Book this plan", @ToAssistant("Book the Tokyo plan", {spent: spentTotal, left: budgetLeft, area: $area}))

@@ -1,0 +1,51 @@
+/*
+ * ouil_doom.h -- Chocolate Doom adapter for the OpenUI client.
+ * Hooks are called from i_video.c (see patches/chocolate-hooks.patch):
+ * video init/finish, the SDL event pump, and each tic.
+ */
+#ifndef OUIL_DOOM_H
+#define OUIL_DOOM_H
+
+/* Parse -openui* parameters (call once, after SDL video init). */
+void OUIL_Init(void);
+
+/* 1 while the overlay owns the screen and all input. */
+int OUIL_IsOpen(void);
+
+/* Per-tic pump: nonblocking stdin (live) or timed replay feeding,
+ * plus the -openui-auto evidence script. */
+void OUIL_Pump(void);
+
+/* Keyboard hook: returns 1 when the event is consumed (toggle key,
+ * or any key while open). scancode is an SDL_Scancode value. */
+int OUIL_HandleKey(int scancode, int down, int typed_char);
+
+/* Mouse button hook (window coords): 1 when consumed. */
+int OUIL_HandleMouseButton(int button, int down, int mx, int my,
+                           int win_w, int win_h);
+
+/* Window focus lost: release game-held keys/buttons once. */
+void OUIL_HandleFocusLost(void);
+
+/* Mouse wheel hook: 1 when consumed. */
+int OUIL_HandleWheel(int y);
+
+/* Paint the overlay into the paletted software framebuffer.
+ * palette_rgba points at 256 SDL_Color-like RGBA quads (the current
+ * PLAYPAL mapping); our theme colours are quantized to the nearest
+ * entries and the LUT is rebuilt whenever the palette changes. */
+void OUIL_Render(unsigned char *vbuf, int w, int h,
+                 const void *palette_rgba);
+
+/* Clear the framebuffer once on the first closed frame. */
+void OUIL_PostCloseClear(unsigned char *vbuf, int w, int h);
+
+/* Fulfil queued auto-script captures from the presented frame. */
+void OUIL_CaptureQueued(unsigned char *vbuf, int w, int h,
+                        const void *palette_rgba);
+
+/* Paint the first-open hint (replay demos, until first open). */
+void OUIL_PaintHint(unsigned char *vbuf, int w, int h,
+                    const void *palette_rgba);
+
+#endif
