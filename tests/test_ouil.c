@@ -639,19 +639,23 @@ static void test_hud_mode(void) {
           "HUD button label intact");
     CHECK(ouil_focus_rect(o, &x0, &y0, &x1, &y1), "HUD button rect available");
     CHECK(x0 >= 0 && y0 >= 0 && x1 <= OUIL_HUD_W && y1 <= OUIL_HUD_H,
-          "HUD button fits 124x38 with no clipping");
+          "HUD button fits 118x38 with no clipping");
     for (i = 0; i < OUIL_HUD_W * OUIL_HUD_H; i++) {
         int x = i % OUIL_HUD_W, y = i / OUIL_HUD_W;
+        /* no chrome header: the old pink square (3,0,7x7) is gone;
+         * row 0 now starts with card content, corner stays clear */
         if (x >= 3 && x < 10 && y >= 0 && y < 7 && fb[i] == OUIL_P_PINK)
             pink++;
         if (y == OUIL_HUD_H - 1 && fb[i] == OUIL_P_PANEL2) panel_row++;
     }
-    CHECK(pink >= 40, "IRIS header square glyph painted");
+    CHECK(pink == 0, "no IRIS chrome header square in HUD mode");
+    CHECK(fb[0] == OUIL_P_TRANSPARENT,
+          "HUD content starts at row 0 (no header bar)");
     CHECK(panel_row < 150, "no modal bottom help footer in HUD mode");
     CHECK(contains(tree_of(o), "SECTOR BRIEF"), "HUD tree has badge text");
     ouil_free(o);
 
-    /* every spec card shape fits the 124x38 HUD unclipped */
+    /* every spec card shape fits the 118x38 HUD unclipped */
     for (c = 0; c < 6; c++) {
         char prog[512];
         ouil_t *h = ouil_new();
@@ -686,7 +690,7 @@ static void test_hud_mode(void) {
               "spec card button intact in HUD");
         CHECK(ouil_focus_rect(h, &bx0, &by0, &bx1, &by1) &&
               bx0 >= 0 && by0 >= 0 && bx1 <= OUIL_HUD_W && by1 <= OUIL_HUD_H,
-              "spec card button rect inside 124x38");
+              "spec card button rect inside 118x38");
         ouil_free(h);
     }
 
@@ -832,7 +836,7 @@ static void test_hud_translucency_and_font(void) {
         int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
         CHECK(ouil_focus_rect(o, &x0, &y0, &x1, &y1) &&
               x0 >= 0 && y0 >= 0 && x1 <= OUIL_HUD_W && y1 <= OUIL_HUD_H,
-              "Row/Progress card button fits 124x38");
+              "Row/Progress card button fits 118x38");
     }
     ouil_free(o);
 }

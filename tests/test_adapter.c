@@ -127,6 +127,12 @@ static void reset_stub_game(void) {
 /* the adapter translation unit under test */
 #include "ouil_doom.c"
 
+/* engine viewport globals stub: zero = fallback anchor
+ * (vx=14, vy=10, vw=292 -> radar (18,14), card (184,14,118)) */
+int viewwindowx;
+int viewwindowy;
+int scaledviewwidth;
+
 /* engine colormaps stub: NULL = dark_lut fallback; tests may point
  * this at fake_colormaps to verify level-20 compositing exactly */
 lighttable_t *colormaps = NULL;
@@ -309,6 +315,9 @@ static void reset_adapter_state(void) {
     hud_next_dismiss_tics = OUIL_IRIS_DISMISS_TICS;
     live_line_len = 0;
     colormaps = NULL;
+    viewwindowx = 0;
+    viewwindowy = 0;
+    scaledviewwidth = 0;
     last_live_tic = -1000000;
     events_path[0] = 0;
     telemetry_path[0] = 0;
@@ -752,7 +761,7 @@ static void test_inset_mouse_compass_render(void) {
     memset(vbuf, 7, sizeof(vbuf));
     OUIL_PaintCompass(vbuf, 320, 200, test_pal);
     saw_green = 0;
-    for (i = 0; i < 320 * 14; i++)
+    for (i = 0; i < 320 * 60; i++)
         if (vbuf[i] == render_lut[OUIL_P_GREEN]) saw_green++;
     CHECK(saw_green > 0, "compass arrow painted in top strip");
     CHECK(vbuf[180 * 320 + 100] == 7, "compass leaves status bar alone");
@@ -771,7 +780,7 @@ static void test_inset_mouse_compass_render(void) {
     memset(vbuf, 7, sizeof(vbuf));
     OUIL_PaintCompass(vbuf, 320, 200, test_pal);
     saw_green = 0;
-    for (i = 0; i < 320 * 14; i++)
+    for (i = 0; i < 320 * 60; i++)
         if (vbuf[i] == render_lut[OUIL_P_GREEN]) saw_green++;
     CHECK(saw_green == 0, "no compass when no target tracked");
 }
@@ -1113,7 +1122,7 @@ static void test_hud_passthrough_and_hotkeys(void) {
         for (corner = 0; corner < OUIL_HUD_W; corner++)
             if (vbuf[(OUIL_HUD_Y + i) * 320 + OUIL_HUD_X + corner] == 9)
                 break;
-    CHECK(vbuf[(OUIL_HUD_Y + 30) * 320 + OUIL_HUD_X + 30] != 9,
+    CHECK(vbuf[(OUIL_HUD_Y + 25) * 320 + OUIL_HUD_X + 60] != 9,
           "corner HUD card painted top-right");
     CHECK(vbuf[100 * 320 + 80] == 9, "center viewport unobstructed");
     CHECK(vbuf[180 * 320 + 100] == 9 && vbuf[180 * 320 + 200] == 9,
@@ -1156,9 +1165,9 @@ static void test_hud_passthrough_and_hotkeys(void) {
     OUIL_Render(vbuf, 320, 200, test_pal);
     CHECK(vbuf[(OUIL_HUD_Y + 30) * 320 + OUIL_HUD_X + 30] == 9,
           "dismissed card rect left for engine repaint (no black fill)");
-    CHECK(OUIL_HUD_X == 190 && OUIL_HUD_Y == 14 &&
-          OUIL_HUD_W == 124 && OUIL_HUD_H == 38,
-          "mini-HUD rect is (190,14,124,38) max");
+    CHECK(OUIL_HUD_X == 184 && OUIL_HUD_Y == 14 &&
+          OUIL_HUD_W == 118 && OUIL_HUD_H == 38,
+          "mini-HUD fallback rect is (184,14,118,38)");
     memset(vbuf, 9, sizeof(vbuf));
     OUIL_Render(vbuf, 320, 200, test_pal);
     CHECK(vbuf[(OUIL_HUD_Y + 30) * 320 + OUIL_HUD_X + 30] == 9,
@@ -1334,8 +1343,8 @@ static void test_radar_and_translucency(void) {
     OUIL_Render(vbuf, 320, 200, test_pal);
     CHECK(vbuf[(OUIL_HUD_Y + 10) * 320 + (OUIL_HUD_X + 110)] == 9,
           "TRANSPARENT card pixels leave 3D scene untouched");
-    /* tag fill at rel (2,8): inside the tag border, left of its text */
-    CHECK(vbuf[(OUIL_HUD_Y + 8) * 320 + (OUIL_HUD_X + 2)] ==
+    /* tag fill at rel (2,4): inside the tag border, left of its text */
+    CHECK(vbuf[(OUIL_HUD_Y + 4) * 320 + (OUIL_HUD_X + 2)] ==
           fake_colormaps[20 * 256 + 9],
           "card GLASS backing darkens scene via colormaps");
     colormaps = NULL;
@@ -1397,6 +1406,47 @@ static void test_radar_and_translucency(void) {
               strcmp(stub_exec_arg, "enemy") == 0,
               "@TrackTarget(\\\"enemy\\\") dispatches to bridge");
     }
+
+    /* viewport anchoring: engine-like inset viewport (32,20,256)
+     * moves radar to (36,24) and card right edge to 284; the old
+     * frame-edge spots stay untouched (no border bleed/residue) */
+    viewwindowx = 32;
+    viewwindowy = 20;
+    scaledviewwidth = 256;
+    stub_state.radar_on = 1;
+    memset(vbuf, 9, sizeof(vbuf));
+    OUIL_Render(vbuf, 320, 200, test_pal);
+    ensure_lut(test_pal);
+    CHECK(vbuf[24 * 320 + 36] == render_lut[OUIL_P_BORDER],
+          "radar anchored at viewwindowx+4, viewwindowy+4");
+    CHECK(vbuf[14 * 320 + 18] == 9,
+          "fallback radar spot untouched under engine viewport");
+    /* card: right edge 284 -> x=166, y=24 (compass inactive) */
+    CHECK(kd(GRAVE) == 1 && hud_visible, "summon card under inset viewport");
+    CHECK(ku(GRAVE) == 1, "grave release consumed");
+    pump_until_card_done();
+    memset(vbuf, 9, sizeof(vbuf));
+    OUIL_Render(vbuf, 320, 200, test_pal);
+    /* tag fill glass at card rel (2,4) -> abs (168,28); old fixed
+     * spot at (312,22) (190+124-2, 14+8) must stay pattern */
+    CHECK(vbuf[28 * 320 + 168] == dark_lut[9],
+          "card anchored right edge inside viewport (glass pixel)");
+    CHECK(vbuf[22 * 320 + 312] == 9,
+          "old frame-edge card spot untouched (no border bleed)");
+    /* compass active pushes the card below the strip (+12) */
+    stub_tracked_active = 1;
+    snprintf(stub_tracked_label, sizeof(stub_tracked_label), "EXIT");
+    stub_tracked_dist = 48;
+    stub_tracked_bearing = 0;
+    memset(vbuf, 9, sizeof(vbuf));
+    OUIL_Render(vbuf, 320, 200, test_pal);
+    CHECK(vbuf[40 * 320 + 168] == dark_lut[9],
+          "card drops below active compass strip");
+    stub_tracked_active = 0;
+    iris_dismiss();
+    viewwindowx = 0;
+    viewwindowy = 0;
+    scaledviewwidth = 0;
 }
 
 static void test_live_action_lines(void) {

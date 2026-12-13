@@ -36,7 +36,8 @@ translucent top-center waypoint compass for a tracked target, and
 a 44x44 **threat radar** top-left (on by default, **R** or
 `@ToggleRadar` toggles) with colour-coded blips for monsters,
 medkits, keys/exit and ammo. Cards render in a 5x7 font into a
-124x38 top-right rect whose `OUIL_P_GLASS` backs darken the 3D
+118-wide top-right rect anchored inside the 3D viewport whose
+`OUIL_P_GLASS` backs darken the 3D
 scene through the engine colormaps (outside pixels stay fully
 see-through) while WASD, firing, turning and mouse look pass
 straight through. Press **F** (or F9) for a card's primary action,

@@ -794,38 +794,15 @@ static void truncate_to(char *buf, size_t cap, const char *s, int maxchars) {
     buf[n] = 0;
 }
 
-/* IRIS compact header: pink square glyph, "IRIS <MODE>" tag and the
- * streamed byte count when it fits. No bottom help footer in HUD
- * mode -- the whole point is that gameplay keys stay live. */
+/* HUD mode has NO chrome header bar (Milestone 4 fix): the old
+ * "IRIS EVENT <bytes>" line wasted ~10px of the 38px mini-HUD on
+ * every card. Content starts at row 0; only the oversized-input
+ * warning strip (rare) still paints, at the very top. Modal mode
+ * keeps its full brand header/footer via paint_chrome below. */
 static void paint_hud_chrome(rctx_t *c) {
-    const char *mode = ouil_mode_str(c->o);
-    int badge_col = OUIL_P_DIM;
-    char left[40];
-    char info[24];
-    int info_w, left_w;
-    if (strcmp(mode, "LIVE") == 0) badge_col = OUIL_P_CYAN;
-    else if (strcmp(mode, "REPLAY") == 0) badge_col = OUIL_P_GOLD;
-    else if (strcmp(mode, "EVENT") == 0) badge_col = OUIL_P_PINK;
-    else if (strcmp(mode, "ENDED") == 0) badge_col = OUIL_P_FAINT;
-
-    /* 7px header row (fill maps to OUIL_P_GLASS in HUD mode): pink
-     * square, IRIS + mode, byte count. No full-height frame here --
-     * a bottom border at row h-1 would defeat the host's vertical
-     * auto-tightening of the painted card height. */
-    fill_rect(c, 0, 0, c->w, HUD_TOP_H, OUIL_P_PANEL2);
-    fill_rect(c, 0, HUD_TOP_H - 1, c->w, 1, OUIL_P_BORDER);
-    fill_rect(c, 3, 0, 7, 7, OUIL_P_PINK); /* the "■" glyph */
-    paint_text1(c, 12, 0, "IRIS", OUIL_P_WHITE);
-    snprintf(left, sizeof(left), " %s", mode[0] ? mode : "LIVE");
-    left_w = 12 + 4 * cell_w(c, 1);
-    paint_text1(c, left_w, 0, left, badge_col);
-    snprintf(info, sizeof(info), "%zuB", ouil_input_bytes(c->o));
-    info_w = text_width(c, info, 1);
-    if (left_w + text_width(c, left, 1) + 8 + info_w <= c->w - 3)
-        paint_text1(c, c->w - 3 - info_w, 0, info, OUIL_P_FAINT);
     if (ouil_oversized(c->o)) {
-        fill_rect(c, 0, HUD_TOP_H, c->w, 8, OUIL_P_RED);
-        paint_text1(c, 3, HUD_TOP_H, "OVERSIZED", OUIL_P_WHITE);
+        fill_rect(c, 0, 0, c->w, 8, OUIL_P_RED);
+        paint_text1(c, 3, 0, "OVERSIZED", OUIL_P_WHITE);
     }
 }
 
@@ -908,7 +885,7 @@ void ouil_render(ouil_t *o, unsigned char *fb, int w, int h) {
     c.o = o; c.fb = fb; c.w = w; c.h = h;
     c.hud = ouil_hud_mode(o);
     if (c.hud) {
-        c.top = HUD_TOP_H + (ouil_oversized(o) ? 8 : 0);
+        c.top = ouil_oversized(o) ? 8 : 0; /* no HUD chrome header */
         c.bottom = 0; /* no modal bottom help footer in HUD mode */
     } else {
         c.top = TOP_H + (ouil_oversized(o) ? 11 : 0);

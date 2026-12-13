@@ -187,7 +187,7 @@ int OUIL_GameBestBackup(const ouil_game_state_t *st,
 /* Build a compact spec-valid OpenUI Lang IRIS card for an event as
  * NUL-terminated text in buf (the adapter streams it into ouil_t at
  * ~2400 B/s). Cards are single-line 5x7 designs (Tag + one Text line
- * + one Button) that fit the 124x38 mini-HUD with no wrapping or
+ * + one Button) that fit the 118x38 mini-HUD with no wrapping or
  * clipping. Returns bytes written (excluding NUL). */
 int OUIL_GameBuildEventCard(const ouil_game_event_t *ev,
                             const ouil_game_state_t *st,

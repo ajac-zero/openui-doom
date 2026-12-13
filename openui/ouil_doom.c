@@ -63,6 +63,14 @@ extern char font8x8_basic[128][8];
  * compositing falls back to the darkened-playpal LUT. */
 typedef unsigned char lighttable_t;
 extern lighttable_t *colormaps;
+
+/* 3D viewport geometry (r_main.h/r_state.h: extern int ...), used
+ * to anchor the radar/card/compass strictly inside the viewport
+ * instead of bleeding onto the stone border at default
+ * screenblocks. Zero in headless tests -> fallback anchor. */
+extern int viewwindowx;
+extern int viewwindowy;
+extern int scaledviewwidth;
 #include "ouil.h"
 #include "ouil_game.h"
 
@@ -366,6 +374,8 @@ static void log_new_events(void) {
                 int ret = OUIL_GameExec(action, arg);
                 fprintf(stderr, "[openui] game exec: %s(%s) -> %d\n",
                         action, arg, ret);
+                if (strcmp(action, "ToggleRadar") == 0)
+                    OUIL_GameRefreshHUD(); /* clean radar clear */
                 if (ret == 2 || strcmp(action, "CloseVisor") == 0)
                     close_visor = 1;
                 else if (ret == 1 && strcmp(action, "EquipWeapon") == 0)
@@ -1119,6 +1129,7 @@ static void auto_script_hud(void) {
             iris_dismiss();
             OUIL_GameExec("TrackTarget", "none");
             OUIL_GameExec("ToggleRadar", "");
+            OUIL_GameRefreshHUD(); /* border+status repaint before capture */
             auto_mark_tic = tic_count;
             auto_stage = 12;
             break;
@@ -1463,6 +1474,13 @@ void OUIL_CaptureQueued(unsigned char *vbuf, int w, int h,
     }
 }
 
+/* Viewport anchor with headless fallback: engine values when the
+ * renderer has sized the view, else (14,10,292) so the radar sits
+ * at (18,14) and the card at (184,14) in unit tests. */
+static int hud_vx(void) { return scaledviewwidth > 0 ? viewwindowx : 14; }
+static int hud_vy(void) { return scaledviewwidth > 0 ? viewwindowy : 10; }
+static int hud_vw(void) { return scaledviewwidth > 0 ? scaledviewwidth : 292; }
+
 /* Darken one 3D pixel behind a translucent OUIL_P_GLASS backing:
  * DOOM's native colormaps at level 20 when available, else the
  * darkened-playpal LUT (headless unit tests, colormaps == NULL). */
@@ -1481,8 +1499,10 @@ void OUIL_PaintRadar(unsigned char *vbuf, int w, int h,
                        const void *palette_rgba) {
     ouil_game_state_t st;
     int x, y, i, count;
-    int cx = OUIL_RADAR_X + OUIL_RADAR_W / 2;
-    int cy = OUIL_RADAR_Y + OUIL_RADAR_H / 2;
+    /* strictly inside the 3D viewport: (viewwindowx+4, viewwindowy+4) */
+    int rx = hud_vx() + 4, ry = hud_vy() + 4;
+    int cx = rx + OUIL_RADAR_W / 2;
+    int cy = ry + OUIL_RADAR_H / 2;
     unsigned char steel;
     if (!O || !hud_mode || !vbuf || !palette_rgba || w != 320 || h != 200)
         return;
@@ -1492,18 +1512,16 @@ void OUIL_PaintRadar(unsigned char *vbuf, int w, int h,
     steel = render_lut[OUIL_P_BORDER];
     for (y = 0; y < OUIL_RADAR_H; y++)
         for (x = 0; x < OUIL_RADAR_W; x++) {
-            int vx = OUIL_RADAR_X + x, vy = OUIL_RADAR_Y + y;
+            int vx = rx + x, vy = ry + y;
             vbuf[vy * w + vx] = glass_pixel(vbuf[vy * w + vx]);
         }
     for (x = 0; x < OUIL_RADAR_W; x++) {
-        vbuf_px(vbuf, w, h, OUIL_RADAR_X + x, OUIL_RADAR_Y, steel);
-        vbuf_px(vbuf, w, h, OUIL_RADAR_X + x,
-                OUIL_RADAR_Y + OUIL_RADAR_H - 1, steel);
+        vbuf_px(vbuf, w, h, rx + x, ry, steel);
+        vbuf_px(vbuf, w, h, rx + x, ry + OUIL_RADAR_H - 1, steel);
     }
     for (y = 0; y < OUIL_RADAR_H; y++) {
-        vbuf_px(vbuf, w, h, OUIL_RADAR_X, OUIL_RADAR_Y + y, steel);
-        vbuf_px(vbuf, w, h, OUIL_RADAR_X + OUIL_RADAR_W - 1,
-                OUIL_RADAR_Y + y, steel);
+        vbuf_px(vbuf, w, h, rx, ry + y, steel);
+        vbuf_px(vbuf, w, h, rx + OUIL_RADAR_W - 1, ry + y, steel);
     }
     /* centre chevron pointing UP (player heading) */
     {
@@ -1537,10 +1555,10 @@ void OUIL_PaintRadar(unsigned char *vbuf, int w, int h,
         if (rr > 20.0) rr = 20.0;
         bx = cx + (int)(sin(rad) * rr + (sin(rad) >= 0 ? 0.5 : -0.5));
         by = cy - (int)(cos(rad) * rr + (cos(rad) >= 0 ? 0.5 : -0.5));
-        if (bx < OUIL_RADAR_X + 1) bx = OUIL_RADAR_X + 1;
-        if (bx > OUIL_RADAR_X + OUIL_RADAR_W - 3) bx = OUIL_RADAR_X + OUIL_RADAR_W - 3;
-        if (by < OUIL_RADAR_Y + 1) by = OUIL_RADAR_Y + 1;
-        if (by > OUIL_RADAR_Y + OUIL_RADAR_H - 3) by = OUIL_RADAR_Y + OUIL_RADAR_H - 3;
+        if (bx < rx + 1) bx = rx + 1;
+        if (bx > rx + OUIL_RADAR_W - 3) bx = rx + OUIL_RADAR_W - 3;
+        if (by < ry + 1) by = ry + 1;
+        if (by > ry + OUIL_RADAR_H - 3) by = ry + OUIL_RADAR_H - 3;
         vbuf_px(vbuf, w, h, bx, by, pix);
         vbuf_px(vbuf, w, h, bx + 1, by, pix);
         vbuf_px(vbuf, w, h, bx, by + 1, pix);
@@ -1548,13 +1566,14 @@ void OUIL_PaintRadar(unsigned char *vbuf, int w, int h,
     }
 }
 
-/* Paint the IRIS mini-HUD card into its top-right rect
- * (190,14,124x38 max) plus the threat radar. Compositing is truly
+/* Paint the IRIS mini-HUD card anchored inside the viewport's
+ * top-right (118x38 max) plus the threat radar. Compositing is truly
  * translucent: OUIL_P_TRANSPARENT leaves the 3D pixel untouched,
  * OUIL_P_GLASS darkens it through the engine colormaps, and every
  * other index maps to PLAYPAL as before. The painted height
  * auto-tightens to the last non-transparent row (typically
- * 22-37px). On dismissal nothing is erased here: iris_dismiss
+ * 20-30px, no chrome header). On dismissal nothing is erased
+ * here: iris_dismiss
  * already repainted the border via OUIL_GameRefreshHUD and the
  * next D_Display repaints the viewport over the card pixels. */
 void OUIL_PaintHudCorner(unsigned char *vbuf, int w, int h,
@@ -1578,10 +1597,21 @@ void OUIL_PaintHudCorner(unsigned char *vbuf, int w, int h,
         if (any) { used_h = y + 1; break; }
     }
     if (used_h <= 0) return;
+    {
+        /* strictly inside the viewport: right edge vx+vw-4, top
+         * vy+4 (pushed below the 10px compass strip when active) */
+        char clabel[24];
+        int cdist = 0, cbearing = 0;
+        int card_x = hud_vx() + hud_vw() - 4 - OUIL_HUD_W;
+        int card_y = hud_vy() + 4;
+        if (OUIL_GameGetTracked(clabel, sizeof(clabel), &cdist, &cbearing))
+            card_y += 12;
+        if (card_x < hud_vx()) card_x = hud_vx();
+        if (card_y < hud_vy()) card_y = hud_vy();
     for (y = 0; y < used_h; y++)
         for (x = 0; x < OUIL_HUD_W; x++) {
             unsigned char idx = hud_idx[y * OUIL_HUD_W + x];
-            int vx = OUIL_HUD_X + x, vy = OUIL_HUD_Y + y;
+            int vx = card_x + x, vy = card_y + y;
             if (idx == OUIL_P_TRANSPARENT) continue; /* see-through */
             if (idx == OUIL_P_GLASS) {
                 vbuf[vy * w + vx] = glass_pixel(vbuf[vy * w + vx]);
@@ -1592,7 +1622,7 @@ void OUIL_PaintHudCorner(unsigned char *vbuf, int w, int h,
     /* gold corner ticks on the (tightened) card frame */
     {
         unsigned char gold = render_lut[OUIL_P_GOLD];
-        int x0 = OUIL_HUD_X, y0 = OUIL_HUD_Y;
+        int x0 = card_x, y0 = card_y;
         int x1 = x0 + OUIL_HUD_W - 1, y1 = y0 + used_h - 1;
         int tick = 6;
         if (tick > used_h) tick = used_h;
@@ -1606,6 +1636,7 @@ void OUIL_PaintHudCorner(unsigned char *vbuf, int w, int h,
             vbuf_px(vbuf, w, h, x0, y1 - i, gold);
             vbuf_px(vbuf, w, h, x1, y1 - i, gold);
         }
+    }
     }
 }
 
@@ -1683,22 +1714,23 @@ void OUIL_PaintCompass(unsigned char *vbuf, int w, int h,
     snprintf(prefix, sizeof(prefix), "[ WAYPOINT: %s  %dm  ", label, dist);
     snprintf(suffix, sizeof(suffix), "%s ]", arrow);
     tw = (int)(strlen(prefix) + strlen(suffix)) * 6;
-    x = (w - tw) / 2;
+    /* centred inside the 3D viewport (never on the stone border) */
+    x = hud_vx() + (hud_vw() - tw) / 2;
     steel = render_lut[OUIL_P_BORDER];
     gold = render_lut[OUIL_P_GOLD];
     green = render_lut[OUIL_P_GREEN];
-    for (yy = 2; yy < 12; yy++)
+    for (yy = hud_vy() + 2; yy < hud_vy() + 12; yy++)
         for (xx = x - 5; xx < x + tw + 5; xx++)
             if (xx >= 0 && xx < w && yy >= 0 && yy < h) {
                 size_t off = (size_t)yy * (size_t)w + (size_t)xx;
                 vbuf[off] = glass_pixel(vbuf[off]);
             }
     for (xx = x - 5; xx < x + tw + 5; xx++) {
-        vbuf_px(vbuf, w, h, xx, 2, steel);
-        vbuf_px(vbuf, w, h, xx, 11, steel);
+        vbuf_px(vbuf, w, h, xx, hud_vy() + 2, steel);
+        vbuf_px(vbuf, w, h, xx, hud_vy() + 11, steel);
     }
-    compass_text(vbuf, w, h, x, 3, prefix, gold);
-    compass_text(vbuf, w, h, x + (int)strlen(prefix) * 6, 3, arrow, green);
+    compass_text(vbuf, w, h, x, hud_vy() + 3, prefix, gold);
+    compass_text(vbuf, w, h, x + (int)strlen(prefix) * 6, hud_vy() + 3, arrow, green);
     compass_text(vbuf, w, h, x + (int)(strlen(prefix) + strlen(arrow)) * 6,
-                 3, " ]", gold);
+                 hud_vy() + 3, " ]", gold);
 }

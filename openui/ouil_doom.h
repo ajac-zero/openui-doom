@@ -61,20 +61,30 @@ void OUIL_PaintCompass(unsigned char *vbuf, int w, int h,
 #define OUIL_INSET_W 288
 #define OUIL_INSET_H 152
 
-/* IRIS mini-HUD rect (top-right, Milestone 4): 124x38 max at
- * (190,14). The painted height auto-tightens to the actual card
- * content (typically 22-37px), so there is zero wasted box space
- * and no overlap with the center crosshair or the DOOM status bar
- * (y=168..199). */
-#define OUIL_HUD_X 190
+/* IRIS mini-HUD rect (top-right, Milestone 4): 118x38 max,
+ * anchored strictly INSIDE the 3D viewport every frame: right
+ * edge = viewwindowx + scaledviewwidth - 4 (so x = right - 118),
+ * y = viewwindowy + 4 (below the compass strip when one is
+ * active). At default screenblocks the viewport is inset by the
+ * green stone border, so anchoring to the framebuffer edges
+ * (the old fixed 190,14) bled onto that border and left residue
+ * on dismiss. The painted height auto-tightens to the actual
+ * card content (typically 20-30px, no chrome header), leaving
+ * zero wasted space and no overlap with the crosshair or the
+ * DOOM status bar (y=168..199). The constants below are the
+ * headless-test fallback anchor (scaledviewwidth == 0):
+ * viewport (14,10,292) -> card at (184,14,118,38), radar at
+ * (18,14,44,44) -- all strictly inside the 320x200 frame. */
+#define OUIL_HUD_X 184
 #define OUIL_HUD_Y 14
-#define OUIL_HUD_W 124
+#define OUIL_HUD_W 118
 #define OUIL_HUD_H 38
 
 /* Threat/motion radar rect (top-left, Milestone 4): translucent
- * 44x44 at (6,14), player-heading-relative, ON by default and
- * toggleable with 'R' or @ToggleRadar. */
-#define OUIL_RADAR_X 6
+ * 44x44 anchored at (viewwindowx+4, viewwindowy+4) inside the
+ * 3D viewport (fallback (18,14) headless), player-heading-
+ * relative, ON by default, toggleable with 'R'/@ToggleRadar. */
+#define OUIL_RADAR_X 18
 #define OUIL_RADAR_Y 14
 #define OUIL_RADAR_W 44
 #define OUIL_RADAR_H 44

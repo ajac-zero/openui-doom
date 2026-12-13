@@ -132,15 +132,17 @@ size_t ouil_input_bytes(const ouil_t *o);
  * silently presented as live input. */
 void ouil_set_mode(ouil_t *o, const char *mode); /* copied, <=31 chars */
 
-/* Compact corner-HUD mode (IRIS): render into a tight 124x38 rect
- * (Milestone 4 mini-HUD) with a compact "IRIS" header, no modal
- * bottom help footer, the 5x7 font at a 6x8 cell, and translucent
- * OUIL_P_GLASS card backs over an OUIL_P_TRANSPARENT buffer. The
- * host composites this buffer into the top-right corner of the
- * 320x200 game frame at (190,14), auto-tightening the painted
- * height to the actual content (typically 22-37px). Modal mode
- * keeps the 8x8 font and opaque panels. */
-#define OUIL_HUD_W 124
+/* Compact corner-HUD mode (IRIS): render into a tight 118x38 rect
+ * (Milestone 4 mini-HUD) with no chrome header bar at all -- just
+ * the 1px border, OUIL_P_GLASS backing and tight content-- no
+ * modal bottom help footer, the 5x7 font at a 6x8 cell, and
+ * translucent backs over an OUIL_P_TRANSPARENT buffer. The host
+ * composites this buffer anchored inside the 3D viewport's
+ * top-right corner (right edge = viewwindowx+scaledviewwidth-4),
+ * auto-tightening the painted height to the actual content
+ * (typically 20-30px). Modal mode keeps the 8x8 font, the full
+ * chrome header/footer and opaque panels. */
+#define OUIL_HUD_W 118
 #define OUIL_HUD_H 38
 void ouil_set_hud_mode(ouil_t *o, int hud);
 int ouil_hud_mode(const ouil_t *o);

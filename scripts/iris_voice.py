@@ -327,7 +327,7 @@ def try_llm(command, tele):
     base = os.environ.get("OPENUI_BASE_URL", "https://api.openai.com/v1")
     model = os.environ.get("OPENUI_MODEL", "gpt-4o-mini")
     system = (
-        "You write compact OpenUI Lang for a 124x38 mini-HUD inside "
+        "You write compact OpenUI Lang for a 118x38 mini-HUD inside "
         "DOOM. Output ONLY a program: a comment line, root = "
         "Stack([badge, txt, act]) style definitions, Tag, "
         "TextContent, Row, Progress(label, value, max), Button. "
