@@ -28,6 +28,7 @@ int M_CheckParmWithArgs(const char *check, int num_args);
 EOF2
 SDL2_CFLAGS=$(sdl2-config --cflags 2>/dev/null || echo "-I/opt/homebrew/include/SDL2")
 cc -std=c99 -Wall -Ibuild/test-adapter -Iopenui $SDL2_CFLAGS \
-   tests/test_adapter.c \
+   -DOUIL_GAME_DETECTOR_ONLY \
+   tests/test_adapter.c openui/ouil_game.c \
    openui/ouil.c openui/ouil_render.c -lm -o build/test-adapter/test_adapter
 ./build/test-adapter/test_adapter 2>/dev/null

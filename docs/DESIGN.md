@@ -39,6 +39,23 @@ into `src/openui/`, applies the hooks patch, and builds with CMake
   keys from the overlay session (releases during the session are
   consumed too, matching the presses the game never saw).
 
+## IRIS HUD mode (default)
+
+`-openui-hud` (the default) replaces the blocking visor with a
+non-blocking corner HUD: `OUIL_IsOpen()` stays false so gameplay
+input is never intercepted, and compact event cards stream into a
+150x74 rect at top-right (166,16) — the center viewport, weapon,
+status bar (y=168..199) and the waypoint compass strip (y=2..13)
+are untouched. A pure state-diffing detector in `ouil_game.c`
+(`OUIL_GamePollEvent`, zero allocation, cooldown-gated) watches
+level starts, low health/ammo, weapon/key pickups and kill
+milestones; each event builds a spec-valid card
+(`OUIL_GameBuildEventCard`) streamed at ~2400 B/s, writes an
+NDJSON line to `-openui-events-out`, refreshes telemetry, and
+auto-dismisses ~5s after streaming completes. **F/F9** runs the
+card's primary action, backtick dismisses or summons a card.
+`-openui-modal` restores the Milestone-2 blocking visor above.
+
 ## Transports
 
 - **Live**: `-openui-live` polls stdin nonblocking every tic

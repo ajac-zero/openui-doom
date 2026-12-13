@@ -80,6 +80,7 @@ typedef struct {
     int top, bottom;      /* visible content band [top, h-bottom) */
     int scroll;
     int paint;            /* 0 = measure only */
+    int hud;              /* IRIS compact corner-HUD mode */
 } rctx_t;
 
 static void px(rctx_t *c, int x, int y, int col) {
@@ -205,6 +206,11 @@ static int wrap_next(wrap_t *w, int *start, int *len) {
 
 static int line_height(int scale) { return scale == 2 ? 18 : 10; }
 
+static int line_height_c(const rctx_t *c, int scale) {
+    if (c->hud) return scale == 2 ? 16 : 9;
+    return line_height(scale);
+}
+
 /* Paint wrapped text; returns height used. */
 static int paint_text(rctx_t *c, int x, int y, int maxw, const char *s,
                       int scale, int col) {
@@ -219,13 +225,13 @@ static int paint_text(rctx_t *c, int x, int y, int maxw, const char *s,
         for (k = 0; k < ln; k++) {
             unsigned char ch = (unsigned char)s[st + k];
             if (ch == '\t') ch = ' ';
-            draw_char(c, cx, y + lines * line_height(scale), ch, scale, col);
+            draw_char(c, cx, y + lines * line_height_c(c, scale), ch, scale, col);
             cx += 8 * scale;
         }
         lines++;
     }
     if (lines == 0) lines = 1;
-    return lines * line_height(scale);
+    return lines * line_height_c(c, scale);
 }
 
 static int paint_text1(rctx_t *c, int x, int y, const char *s, int col) {
@@ -264,6 +270,7 @@ static int paint_children(rctx_t *c, const ouil_value_t *children,
                           int x, int y, int w, int gap) {
     int i, cy = y;
     if (!children) return 0;
+    if (c->hud && gap > 2) gap = 2; /* tighter IRIS card spacing */
     if (ouil_value_kind(children) == V_ARR) {
         for (i = 0; i < ouil_value_len(children); i++) {
             const ouil_value_t *item = ouil_value_item(children, i);
@@ -484,11 +491,12 @@ static int paint_comp(rctx_t *c, const ouil_value_t *v, int x, int y, int w) {
         const char *dir = prop_str(c->o, v, "direction");
         if (strcmp(dir, "row") == 0 && ch && ouil_value_kind(ch) == V_ARR) {
             int n = ouil_value_len(ch), i, maxh = 0;
-            int cw = n > 0 ? (w - (n - 1) * 5) / n : w;
+            int rgap = c->hud ? 2 : 5;
+            int cw = n > 0 ? (w - (n - 1) * rgap) / n : w;
             if (cw < 16) cw = 16;
             for (i = 0; i < n; i++) {
                 int hh = paint_value(c, ouil_value_item(ch, i),
-                                     x + i * (cw + 5), y, cw);
+                                     x + i * (cw + rgap), y, cw);
                 if (hh > maxh) maxh = hh;
             }
             return maxh;
@@ -498,24 +506,28 @@ static int paint_comp(rctx_t *c, const ouil_value_t *v, int x, int y, int w) {
     if (strcmp(type, "Card") == 0) {
         const ouil_value_t *title = ouil_value_get(v, "title");
         const ouil_value_t *ch = ouil_value_get(v, "children");
-        int pad = 7, cy = y + 6, hh;
+        int pad = c->hud ? 4 : 7, cy = y + (c->hud ? 3 : 6), hh;
+        int title_h = c->hud ? 11 : 13;
         /* measure first so the panel box covers the full height */
         {
             rctx_t m = *c;
             int inner_h = 0;
             m.paint = 0;
-            if (title) inner_h += 13;
+            if (title) inner_h += title_h;
             if (ch) inner_h += paint_children(&m, ch, x + pad, cy + 14 +
-                                              (title ? 13 : 0), w - pad * 2, 5);
-            hh = 6 + inner_h + 6;
+                                              (title ? title_h : 0),
+                                              w - pad * 2, 5);
+            hh = (c->hud ? 3 : 6) + inner_h + (c->hud ? 3 : 6);
             fill_rect(c, x, y, w, hh, OUIL_P_PANEL);
             border_rect(c, x, y, w, hh, OUIL_P_BORDER);
             fill_rect(c, x, y, w, 2, OUIL_P_PINK);
             if (title) {
                 const char *ts = ouil_value_tostring(c->o, title);
-                paint_text1(c, x + pad, y + 5, ts, OUIL_P_GOLD);
-                fill_rect(c, x + 1, y + 13, w - 2, 1, OUIL_P_BORDER);
-                cy = y + 16;
+                paint_text1(c, x + pad, y + (c->hud ? 3 : 5), ts,
+                            OUIL_P_GOLD);
+                fill_rect(c, x + 1, y + (c->hud ? 11 : 13), w - 2, 1,
+                          OUIL_P_BORDER);
+                cy = y + (c->hud ? 13 : 16);
             }
             if (ch) paint_children(c, ch, x + pad, cy, w - pad * 2, 5);
             return hh;
@@ -544,10 +556,10 @@ static int paint_comp(rctx_t *c, const ouil_value_t *v, int x, int y, int w) {
         const char *t = prop_str(c->o, v, "text");
         int col = tag_color(prop_str(c->o, v, "color"));
         int tw = text_width(t, 1);
-        int bw = tw + 10, bh = 12;
+        int bw = tw + 10, bh = c->hud ? 11 : 12;
         fill_rect(c, x, y, bw, bh, OUIL_P_PANEL2);
         border_rect(c, x, y, bw, bh, col);
-        paint_text1(c, x + 5, y + 2, t, col);
+        paint_text1(c, x + 5, y + (c->hud ? 1 : 2), t, col);
         return bh + 2;
     }
     if (strcmp(type, "Metric") == 0) {
@@ -564,7 +576,7 @@ static int paint_comp(rctx_t *c, const ouil_value_t *v, int x, int y, int w) {
         const ouil_value_t *act = ouil_value_get(v, "action");
         const char *var = prop_str(c->o, v, "variant");
         int focused = c->paint && focus_is_next(c);
-        int bh = 16;
+        int bh = c->hud ? 14 : 16;
         int face = focused ? OUIL_P_BUTTON_HOT : OUIL_P_BUTTON;
         int bord = focused ? OUIL_P_PINK :
                    strcmp(var, "primary") == 0 ? OUIL_P_PINK : OUIL_P_BORDER;
@@ -572,8 +584,14 @@ static int paint_comp(rctx_t *c, const ouil_value_t *v, int x, int y, int w) {
                    ? OUIL_P_WHITE : OUIL_P_TEXT;
         fill_rect(c, x, y, w, bh, face);
         border_rect(c, x, y, w, bh, bord);
-        if (focused) paint_text1(c, x + 4, y + 4, ">", OUIL_P_PINK);
-        paint_text1(c, x + 13, y + 4, lab, tcol);
+        if (c->hud) {
+            /* tight label offset so an 18-char "[F] EQUIP ..." label
+             * fits the 148px content width without clipping */
+            paint_text1(c, x + 3, y + 3, lab, tcol);
+        } else {
+            if (focused) paint_text1(c, x + 4, y + 4, ">", OUIL_P_PINK);
+            paint_text1(c, x + 13, y + 4, lab, tcol);
+        }
         if (c->paint)
             ouil_register_interactive(c->o, x, y, x + w, y + bh, lab, act,
                                       0, NULL, NULL);
@@ -686,6 +704,7 @@ static int paint_value(rctx_t *c, const ouil_value_t *v, int x, int y, int w) {
 
 #define TOP_H 15
 #define BOT_H 13
+#define HUD_TOP_H 11
 
 static void draw_text_right(rctx_t *c, int xright, int y, const char *s,
                             int col) {
@@ -701,8 +720,41 @@ static void truncate_to(char *buf, size_t cap, const char *s, int maxchars) {
     buf[n] = 0;
 }
 
+/* IRIS compact header: pink square glyph, "IRIS <MODE>" tag and the
+ * streamed byte count when it fits. No bottom help footer in HUD
+ * mode -- the whole point is that gameplay keys stay live. */
+static void paint_hud_chrome(rctx_t *c) {
+    const char *mode = ouil_mode_str(c->o);
+    int badge_col = OUIL_P_DIM;
+    char left[40];
+    char info[24];
+    int info_w, left_w;
+    if (strcmp(mode, "LIVE") == 0) badge_col = OUIL_P_CYAN;
+    else if (strcmp(mode, "REPLAY") == 0) badge_col = OUIL_P_GOLD;
+    else if (strcmp(mode, "EVENT") == 0) badge_col = OUIL_P_PINK;
+    else if (strcmp(mode, "ENDED") == 0) badge_col = OUIL_P_FAINT;
+
+    fill_rect(c, 0, 0, c->w, HUD_TOP_H, OUIL_P_PANEL2);
+    fill_rect(c, 0, HUD_TOP_H - 1, c->w, 1, OUIL_P_BORDER);
+    fill_rect(c, 3, 2, 7, 7, OUIL_P_PINK); /* the "■" glyph */
+    paint_text1(c, 14, 2, "IRIS", OUIL_P_WHITE);
+    snprintf(left, sizeof(left), " %s", mode[0] ? mode : "LIVE");
+    left_w = 14 + 4 * 8;
+    paint_text1(c, left_w, 2, left, badge_col);
+    snprintf(info, sizeof(info), "%zuB", ouil_input_bytes(c->o));
+    info_w = text_width(info, 1);
+    if (left_w + text_width(left, 1) + 8 + info_w <= c->w - 3)
+        paint_text1(c, c->w - 3 - info_w, 2, info, OUIL_P_FAINT);
+    if (ouil_oversized(c->o)) {
+        fill_rect(c, 0, HUD_TOP_H, c->w, 11, OUIL_P_RED);
+        paint_text1(c, 3, HUD_TOP_H + 2, "OVERSIZED", OUIL_P_WHITE);
+    }
+    border_rect(c, 0, 0, c->w, c->h, OUIL_P_BORDER);
+}
+
 static void paint_chrome(rctx_t *c) {
     const char *mode = ouil_mode_str(c->o);
+    if (c->hud) { paint_hud_chrome(c); return; }
     int badge_col = OUIL_P_DIM;
     if (strcmp(mode, "LIVE") == 0) badge_col = OUIL_P_CYAN;
     else if (strcmp(mode, "REPLAY") == 0) badge_col = OUIL_P_GOLD;
@@ -777,14 +829,20 @@ void ouil_render(ouil_t *o, unsigned char *fb, int w, int h) {
     if (!o || !fb || w <= 0 || h <= 0) return;
     memset(&c, 0, sizeof(c));
     c.o = o; c.fb = fb; c.w = w; c.h = h;
-    c.top = TOP_H + (ouil_oversized(o) ? 11 : 0);
-    c.bottom = BOT_H;
+    c.hud = ouil_hud_mode(o);
+    if (c.hud) {
+        c.top = HUD_TOP_H + (ouil_oversized(o) ? 11 : 0);
+        c.bottom = 0; /* no modal bottom help footer in HUD mode */
+    } else {
+        c.top = TOP_H + (ouil_oversized(o) ? 11 : 0);
+        c.bottom = BOT_H;
+    }
     c.paint = 1;
 
     for (iter = 0; iter < 3; iter++) {
         int is_comp = 0;
         const ouil_value_t *root = ouil_prepare_root(o, &is_comp);
-        int margin = 6;
+        int margin = c.hud ? 1 : 6;
         int content_w = w - margin * 2;
         int view_h = h - c.top - c.bottom;
         int total_h, max_scroll, y0;

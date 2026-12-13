@@ -61,4 +61,17 @@ void OUIL_PaintCompass(unsigned char *vbuf, int w, int h,
 #define OUIL_INSET_W 288
 #define OUIL_INSET_H 152
 
+/* IRIS corner HUD rect (top-right): 150x74 at (166,16) -- leaves the
+ * center viewport, the weapon and the status bar (y=168..199) fully
+ * unobstructed; the waypoint compass strip stays at y=2..13. */
+#define OUIL_HUD_X 166
+#define OUIL_HUD_Y 16
+#define OUIL_HUD_W 150
+#define OUIL_HUD_H 74
+
+/* Paint the IRIS corner HUD card (HUD mode, when a card is visible)
+ * into the top-right rect. Called every frame while closed. */
+void OUIL_PaintHudCorner(unsigned char *vbuf, int w, int h,
+                         const void *palette_rgba);
+
 #endif

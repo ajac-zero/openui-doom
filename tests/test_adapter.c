@@ -32,6 +32,7 @@
 static char replay_path_buf[256] = "/tmp/ouil_test_replay.oui";
 static char shot_dir_buf[256] = "/tmp/ouil_test_shots";
 static int stub_live, stub_replay, stub_shot;
+static int stub_modal;
 
 static char *myargv_data[8];
 char **myargv = myargv_data;
@@ -39,6 +40,7 @@ int myargc = 5;
 
 int M_CheckParm(const char *check) {
     if (strcmp(check, "-openui-live") == 0) return stub_live ? 1 : 0;
+    if (strcmp(check, "-openui-modal") == 0) return stub_modal ? 1 : 0;
     return 0;
 }
 int M_CheckParmWithArgs(const char *check, int num_args) {
@@ -284,6 +286,21 @@ static void reset_adapter_state(void) {
     tic_count = 0;
     last_event_seen = 0;
     draining_events = 0;
+    /* modal by default for the Milestone-1/2 tests; HUD tests flip
+     * stub_modal back to 0 before OUIL_Init */
+    stub_modal = 1;
+    hud_mode = 0;
+    if (O) ouil_set_hud_mode(O, 0);
+    hud_visible = 0;
+    hud_pending_active = 0;
+    hud_pending_len = hud_pending_pos = 0;
+    hud_deadline_tic = -1;
+    hud_just_hidden = 0;
+    hud_f_held = 0;
+    hud_f_consumed = 0;
+    last_live_tic = -1000000;
+    events_path[0] = 0;
+    telemetry_path[0] = 0;
     reset_stub_game();
 }
 
@@ -748,9 +765,396 @@ static void test_inset_mouse_compass_render(void) {
     CHECK(saw_green == 0, "no compass when no target tracked");
 }
 
+/* --- part 4: IRIS detector, card builder, HUD passthrough --------- */
+
+static ouil_game_state_t ev_base_state(void) {
+    ouil_game_state_t st;
+    memset(&st, 0, sizeof(st));
+    st.in_level = 1;
+    st.doom1 = 1;
+    st.episode = 1;
+    st.map = 1;
+    st.health = 100;
+    st.armor = 0;
+    st.ready_weapon = 1; /* pistol */
+    st.weapons_owned = (1 << 0) | (1 << 1) | (1 << 2); /* fist/pistol/sg */
+    st.ammo[0] = 50;
+    st.ammo[1] = 8;
+    st.kills = 0;
+    st.total_kills = 19;
+    st.exit_target.found = 1;
+    st.exit_target.dist = 59;
+    st.nearest_medkit.found = 1;
+    st.nearest_medkit.dist = 13;
+    return st;
+}
+
+static int poll1(ouil_game_state_t *st, ouil_game_event_t *ev) {
+    return OUIL_GamePollEvent(st, ev);
+}
+
+static void test_event_detector(void) {
+    ouil_game_event_t ev;
+    ouil_game_state_t st;
+    int i, t;
+
+    /* LEVEL_START: once on entry, again on map change, no refire */
+    OUIL_GameResetEvents();
+    st = ev_base_state();
+    t = poll1(&st, &ev);
+    CHECK(t == OUIL_EV_LEVEL_START && strcmp(ev.name, "E1M1") == 0,
+          "LEVEL_START fires on first in-level poll");
+    CHECK(poll1(&st, &ev) == OUIL_EV_NONE, "LEVEL_START does not refire");
+    st.map = 2;
+    t = poll1(&st, &ev);
+    CHECK(t == OUIL_EV_LEVEL_START && strcmp(ev.name, "E1M2") == 0,
+          "LEVEL_START fires on map change");
+
+    /* LOW_HEALTH: crossing below 40 on damage, cooldown, then again */
+    OUIL_GameResetEvents();
+    st = ev_base_state();
+    poll1(&st, &ev); /* drain LEVEL_START baseline */
+    st.health = 50;
+    CHECK(poll1(&st, &ev) == OUIL_EV_NONE, "no LOW_HEALTH at 50hp");
+    st.health = 39;
+    t = poll1(&st, &ev);
+    CHECK(t == OUIL_EV_LOW_HEALTH && ev.value == 39,
+          "LOW_HEALTH fires crossing below 40");
+    st.health = 30;
+    CHECK(poll1(&st, &ev) == OUIL_EV_NONE,
+          "LOW_HEALTH cooldown suppresses immediate refire");
+    for (i = 0; i < OUIL_EV_COOLDOWN_TICS + 10; i++)
+        CHECK(poll1(&st, &ev) == OUIL_EV_NONE,
+              "LOW_HEALTH quiet while standing at low hp");
+    st.health = 25;
+    CHECK(poll1(&st, &ev) == OUIL_EV_LOW_HEALTH,
+          "LOW_HEALTH fires again after cooldown on new damage");
+
+    /* LOW_AMMO: pistol bullets drop to 5 with shotgun backup */
+    OUIL_GameResetEvents();
+    st = ev_base_state();
+    poll1(&st, &ev);
+    st.ammo[0] = 6;
+    CHECK(poll1(&st, &ev) == OUIL_EV_NONE, "no LOW_AMMO at 6 bullets");
+    st.ammo[0] = 5;
+    t = poll1(&st, &ev);
+    CHECK(t == OUIL_EV_LOW_AMMO && strcmp(ev.name, "SHOTGUN") == 0 &&
+          strcmp(ev.arg, "shotgun") == 0 && ev.value == 5,
+          "LOW_AMMO at 5 bullets recommends shotgun backup");
+    st.ammo[0] = 4;
+    CHECK(poll1(&st, &ev) == OUIL_EV_NONE, "LOW_AMMO cooldown");
+
+    /* LOW_AMMO needs a backup with ammo */
+    OUIL_GameResetEvents();
+    st = ev_base_state();
+    st.weapons_owned = (1 << 0) | (1 << 1);
+    poll1(&st, &ev);
+    st.ammo[0] = 5;
+    CHECK(poll1(&st, &ev) == OUIL_EV_NONE,
+          "no LOW_AMMO without an armed backup weapon");
+
+    /* LOW_AMMO shells threshold (ready shotgun -> chaingun backup) */
+    OUIL_GameResetEvents();
+    st = ev_base_state();
+    st.ready_weapon = 2;
+    st.weapons_owned |= (1 << 3);
+    poll1(&st, &ev);
+    st.ammo[1] = 2;
+    t = poll1(&st, &ev);
+    CHECK(t == OUIL_EV_LOW_AMMO && strcmp(ev.arg, "chaingun") == 0,
+          "LOW_AMMO at 2 shells recommends chaingun");
+
+    /* WEAPON_PICKUP */
+    OUIL_GameResetEvents();
+    st = ev_base_state();
+    st.weapons_owned = (1 << 0) | (1 << 1);
+    poll1(&st, &ev);
+    st.weapons_owned |= (1 << 2);
+    t = poll1(&st, &ev);
+    CHECK(t == OUIL_EV_WEAPON_PICKUP && strcmp(ev.name, "SHOTGUN") == 0 &&
+          strcmp(ev.arg, "shotgun") == 0, "WEAPON_PICKUP carries shotgun");
+    CHECK(poll1(&st, &ev) == OUIL_EV_NONE, "WEAPON_PICKUP fires once");
+
+    /* KEY_PICKUP */
+    OUIL_GameResetEvents();
+    st = ev_base_state();
+    poll1(&st, &ev);
+    st.cards[4] = 1;
+    t = poll1(&st, &ev);
+    CHECK(t == OUIL_EV_KEY_PICKUP && strcmp(ev.name, "YELLOW SKULL") == 0,
+          "KEY_PICKUP carries the new key name");
+
+    /* KILL_MILESTONE at 50% and 100%, and never at total 0 */
+    OUIL_GameResetEvents();
+    st = ev_base_state();
+    st.total_kills = 10;
+    poll1(&st, &ev);
+    st.kills = 5;
+    t = poll1(&st, &ev);
+    CHECK(t == OUIL_EV_KILL_MILESTONE && ev.value == 5 && ev.aux == 10,
+          "KILL_MILESTONE at 50%");
+    st.kills = 7;
+    CHECK(poll1(&st, &ev) == OUIL_EV_NONE, "no milestone between thresholds");
+    st.kills = 10;
+    t = poll1(&st, &ev);
+    CHECK(t == OUIL_EV_KILL_MILESTONE && ev.value == 10,
+          "KILL_MILESTONE at 100%");
+    OUIL_GameResetEvents();
+    st = ev_base_state();
+    st.total_kills = 0;
+    poll1(&st, &ev);
+    st.kills = 5;
+    CHECK(poll1(&st, &ev) == OUIL_EV_NONE,
+          "no KILL_MILESTONE when total_kills is 0");
+}
+
+static int quoted_len_after(const char *buf, const char *marker) {
+    const char *p = strstr(buf, marker);
+    const char *q;
+    if (!p) return -1;
+    q = strchr(p + strlen(marker), '"');
+    if (!q) return -1;
+    return (int)(strchr(q + 1, '"') - (q + 1));
+}
+
+static void check_card(const ouil_game_event_t *ev,
+                       const ouil_game_state_t *st, const char *badge,
+                       const char *button, const char *action) {
+    char buf[3072];
+    unsigned char fb[OUIL_HUD_W * OUIL_HUD_H];
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0, n;
+    ouil_t *h;
+    n = OUIL_GameBuildEventCard(ev, st, buf, sizeof(buf));
+    CHECK(n > 300, "event card is a few hundred bytes (streams visibly)");
+    CHECK(strstr(buf, badge) != NULL, "card carries its badge");
+    CHECK(strstr(buf, button) != NULL, "card carries its [F] button");
+    CHECK(strstr(buf, action) != NULL, "card carries its action");
+    CHECK(quoted_len_after(buf, "Text(\"") >= 0 &&
+          quoted_len_after(buf, "Text(\"") <= 18,
+          "card first text line fits 18 chars (no wrap)");
+    CHECK(quoted_len_after(buf, "Button(\"") >= 0 &&
+          quoted_len_after(buf, "Button(\"") <= 18,
+          "card button label fits 18 chars (no clipping)");
+    h = ouil_new();
+    ouil_set_hud_mode(h, 1);
+    ouil_feed(h, buf, strlen(buf));
+    ouil_end_stream(h);
+    ouil_render(h, fb, OUIL_HUD_W, OUIL_HUD_H);
+    CHECK(ouil_interactive_count(h) == 1 &&
+          strcmp(ouil_interactive_label(h, 0), button) == 0,
+          "built card renders its button in HUD");
+    CHECK(ouil_focus_rect(h, &x0, &y0, &x1, &y1) &&
+          x0 >= 0 && y0 >= 0 && x1 <= OUIL_HUD_W && y1 <= OUIL_HUD_H,
+          "built card button rect inside 150x74");
+    ouil_free(h);
+}
+
+static void test_card_builder(void) {
+    ouil_game_event_t ev;
+    ouil_game_state_t st = ev_base_state();
+    char disp[24], equip[24];
+
+    CHECK(OUIL_GameBestBackup(&st, disp, sizeof(disp), equip,
+                              sizeof(equip)) &&
+          strcmp(disp, "SHOTGUN") == 0 && strcmp(equip, "shotgun") == 0,
+          "best backup prefers owned shotgun");
+
+    memset(&ev, 0, sizeof(ev)); ev.type = OUIL_EV_LEVEL_START;
+    check_card(&ev, &st, "SECTOR BRIEF", "[F] TRACK EXIT",
+               "@TrackTarget(\"exit\")");
+
+    st.health = 28;
+    memset(&ev, 0, sizeof(ev)); ev.type = OUIL_EV_LOW_HEALTH;
+    check_card(&ev, &st, "TRIAGE", "[F] TRACK MEDKIT",
+               "@TrackTarget(\"medkit\")");
+
+    st = ev_base_state();
+    memset(&ev, 0, sizeof(ev)); ev.type = OUIL_EV_LOW_AMMO;
+    snprintf(ev.name, sizeof(ev.name), "SHOTGUN");
+    snprintf(ev.arg, sizeof(ev.arg), "shotgun");
+    check_card(&ev, &st, "LOW AMMO", "[F] EQUIP SHOTGUN",
+               "@EquipWeapon(\"shotgun\")");
+
+    memset(&ev, 0, sizeof(ev)); ev.type = OUIL_EV_WEAPON_PICKUP;
+    snprintf(ev.name, sizeof(ev.name), "SHOTGUN");
+    snprintf(ev.arg, sizeof(ev.arg), "shotgun");
+    check_card(&ev, &st, "WEAPON READY", "[F] EQUIP SHOTGUN",
+               "@EquipWeapon(\"shotgun\")");
+
+    st.exit_target.dist = 9;
+    memset(&ev, 0, sizeof(ev)); ev.type = OUIL_EV_KEY_PICKUP;
+    snprintf(ev.name, sizeof(ev.name), "BLUE KEY");
+    check_card(&ev, &st, "KEY ACQUIRED", "[F] TRACK EXIT",
+               "@TrackTarget(\"exit\")");
+
+    st = ev_base_state();
+    st.kills = 5; st.total_kills = 10;
+    memset(&ev, 0, sizeof(ev)); ev.type = OUIL_EV_KILL_MILESTONE;
+    check_card(&ev, &st, "RECON", "[F] TRACK EXIT",
+               "@TrackTarget(\"exit\")");
+}
+
+static void init_hud(void) {
+    reset_adapter_state();
+    stub_live = 0; stub_replay = 0; stub_shot = 0;
+    stub_modal = 0; /* no -openui-modal: HUD is the default */
+    myargv[0] = (char *)"test_adapter";
+    stub_state = ev_base_state();
+    OUIL_Init();
+}
+
+static void pump_until_card_done(void) {
+    int guard;
+    for (guard = 0; guard < 500 && hud_pending_active; guard++)
+        OUIL_Pump();
+}
+
+static void test_hud_passthrough_and_hotkeys(void) {
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0, i, corner = 0;
+    init_hud();
+    CHECK(hud_mode && ouil_hud_mode(O), "HUD mode is the default");
+    CHECK(!OUIL_IsOpen(), "HUD card never opens the modal visor");
+
+    pump_n(1); /* detector LEVEL_START queues the brief */
+    CHECK(hud_visible && hud_pending_active, "LEVEL_START queued a card");
+    pump_until_card_done();
+    CHECK(hud_visible && !hud_pending_active, "brief streamed in");
+    CHECK(ouil_input_bytes(O) > 300, "card bytes fed at stream rate");
+
+    memset(vbuf, 9, sizeof(vbuf));
+    OUIL_Render(vbuf, 320, 200, test_pal);
+    CHECK(ouil_interactive_count(O) == 1 &&
+          strcmp(ouil_interactive_label(O, 0), "[F] TRACK EXIT") == 0,
+          "brief primary button registered");
+    CHECK(ouil_focus_rect(O, &x0, &y0, &x1, &y1) &&
+          x0 >= 0 && y0 >= 0 && x1 <= OUIL_HUD_W && y1 <= OUIL_HUD_H,
+          "brief button inside the corner rect");
+    for (i = 0; i < OUIL_HUD_H; i++)
+        for (corner = 0; corner < OUIL_HUD_W; corner++)
+            if (vbuf[(OUIL_HUD_Y + i) * 320 + OUIL_HUD_X + corner] == 9)
+                break;
+    CHECK(vbuf[(OUIL_HUD_Y + 30) * 320 + OUIL_HUD_X + 30] != 9,
+          "corner HUD card painted top-right");
+    CHECK(vbuf[100 * 320 + 80] == 9, "center viewport unobstructed");
+    CHECK(vbuf[180 * 320 + 100] == 9 && vbuf[180 * 320 + 200] == 9,
+          "DOOM status bar intact under HUD card");
+    CHECK(vbuf[40 * 320 + 100] == 9, "card paints only its own rect");
+
+    /* gameplay input passes straight through while the card shows */
+    CHECK(kd(W) == 0 && ku(W) == 0, "W passes through in HUD mode");
+    CHECK(kd(A) == 0 && ku(A) == 0, "A passes through in HUD mode");
+    CHECK(kd(SDL_SCANCODE_S) == 0 && ku(SDL_SCANCODE_S) == 0,
+          "S passes through in HUD mode");
+    CHECK(kd(SDL_SCANCODE_D) == 0 && ku(SDL_SCANCODE_D) == 0,
+          "D passes through in HUD mode");
+    CHECK(bd(LEFTB) == 0 && bu(LEFTB) == 0, "mouse fire passes through");
+    CHECK(OUIL_HandleWheel(1) == 0, "wheel passes through in HUD mode");
+    CHECK(!OUIL_IsOpen(), "still not modal after gameplay keys");
+
+    /* F fires the primary action and dismisses cleanly */
+    stub_exec_calls = 0; stub_exec_ret = 1;
+    CHECK(kd(SDL_SCANCODE_F) == 1, "F consumed while card visible");
+    CHECK(stub_exec_calls == 1 &&
+          strcmp(stub_exec_action, "TrackTarget") == 0 &&
+          strcmp(stub_exec_arg, "exit") == 0,
+          "F executed @TrackTarget(exit)");
+    CHECK(!hud_visible, "F dismisses the card");
+    CHECK(ku(SDL_SCANCODE_F) == 1, "F release swallowed after consume");
+    CHECK(kd(SDL_SCANCODE_F) == 0 && ku(SDL_SCANCODE_F) == 0,
+          "F belongs to the game when no card shows");
+
+    /* one clear pass after dismissal, then untouched again */
+    memset(vbuf, 9, sizeof(vbuf));
+    OUIL_Render(vbuf, 320, 200, test_pal);
+    CHECK(vbuf[(OUIL_HUD_Y + 30) * 320 + OUIL_HUD_X + 30] == 0,
+          "dismissed card rect cleared once");
+    memset(vbuf, 9, sizeof(vbuf));
+    OUIL_Render(vbuf, 320, 200, test_pal);
+    CHECK(vbuf[(OUIL_HUD_Y + 30) * 320 + OUIL_HUD_X + 30] == 9,
+          "no stale card pixels after clear");
+
+    /* backtick: summon, repeat-safe, dismiss */
+    reset_stub_game();
+    stub_state = ev_base_state();
+    CHECK(kd(GRAVE) == 1 && hud_visible && hud_pending_active,
+          "backtick summons a card when hidden");
+    CHECK(kd(GRAVE) == 1 && hud_visible,
+          "backtick repeat does not re-toggle");
+    CHECK(ku(GRAVE) == 1, "backtick release consumed");
+    pump_until_card_done();
+    OUIL_Render(vbuf, 320, 200, test_pal);
+    CHECK(kd(GRAVE) == 1 && !hud_visible, "backtick dismisses the card");
+    CHECK(ku(GRAVE) == 1, "backtick release consumed");
+
+    /* F9 also fires the primary action in HUD mode */
+    CHECK(kd(GRAVE) == 1 && hud_visible, "summon again for F9");
+    CHECK(ku(GRAVE) == 1, "grave up");
+    pump_until_card_done();
+    OUIL_Render(vbuf, 320, 200, test_pal);
+    stub_exec_calls = 0; stub_exec_ret = 1;
+    CHECK(kd(F9) == 1 && stub_exec_calls == 1 && !hud_visible,
+          "F9 fires primary action and dismisses");
+    CHECK(ku(F9) == 1, "F9 release consumed");
+}
+
+static void test_hud_auto_dismiss_and_events_out(void) {
+    char buf[8192];
+    FILE *f;
+    size_t n;
+    init_hud();
+    snprintf(events_path, sizeof(events_path), "/tmp/ouil_test_events.ndjson");
+    snprintf(telemetry_path, sizeof(telemetry_path),
+             "/tmp/ouil_test_telemetry.json");
+    remove("/tmp/ouil_test_events.ndjson");
+    remove("/tmp/ouil_test_telemetry.json");
+
+    stub_state = ev_base_state();
+    pump_n(1); /* LEVEL_START */
+    pump_until_card_done();
+    CHECK(hud_visible, "card visible before auto-dismiss");
+    pump_n(OUIL_IRIS_DISMISS_TICS + 5);
+    CHECK(!hud_visible, "card auto-dismisses after ~180 tics");
+
+    /* damage crossing below 40 emits NDJSON + refreshes telemetry */
+    stub_state.health = 39;
+    pump_n(3);
+    f = fopen("/tmp/ouil_test_events.ndjson", "rb");
+    CHECK(f != NULL, "events-out file written");
+    if (f) {
+        n = fread(buf, 1, sizeof(buf) - 1, f);
+        buf[n] = 0;
+        fclose(f);
+        CHECK(strstr(buf, "\"event\":\"LEVEL_START\"") != NULL,
+              "NDJSON has LEVEL_START line");
+        CHECK(strstr(buf, "\"event\":\"LOW_HEALTH\"") != NULL,
+              "NDJSON has LOW_HEALTH line");
+        CHECK(strstr(buf, "\"value\":39") != NULL,
+              "NDJSON carries the event value");
+    }
+    f = fopen("/tmp/ouil_test_telemetry.json", "rb");
+    CHECK(f != NULL, "telemetry-out refreshed on event");
+    if (f) {
+        n = fread(buf, 1, sizeof(buf) - 1, f);
+        buf[n] = 0;
+        fclose(f);
+        CHECK(strstr(buf, "\"health\":39") != NULL,
+              "telemetry snapshot shows event-time health");
+    }
+
+    /* modal flag still available for the tokyo demo */
+    reset_adapter_state();
+    stub_modal = 1; stub_live = 0; stub_replay = 0; stub_shot = 0;
+    myargv[0] = (char *)"test_adapter";
+    OUIL_Init();
+    CHECK(!hud_mode && !ouil_hud_mode(O), "-openui-modal selects modal");
+}
+
 int main(void) {
     myargv[0] = (char *)"test_adapter";
     OUIL_Init();
+    hud_mode = 0; /* Milestone-1/2 tests below drive the modal visor */
+    if (O) ouil_set_hud_mode(O, 0);
+    stub_modal = 1;
     test_held_movement_across_open();
     test_toggle_repeat();
     test_focus_loss();
@@ -762,6 +1166,10 @@ int main(void) {
     test_live_not_gated();
     test_game_sync_and_dispatch();
     test_inset_mouse_compass_render();
+    test_event_detector();
+    test_card_builder();
+    test_hud_passthrough_and_hotkeys();
+    test_hud_auto_dismiss_and_events_out();
     printf("adapter checks=%d failures=%d\n", checks, failures);
     return failures > 200 ? 200 : failures;
 }

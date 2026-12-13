@@ -152,7 +152,7 @@ index 6ff3b80..7890981 100644
      {
          I_ReadMouse();
      }
-@@ -769,6 +801,21 @@ void I_FinishUpdate (void)
+@@ -769,6 +801,22 @@ void I_FinishUpdate (void)
      // Draw disk icon before blit, if necessary.
      V_DrawDiskIcon();
  
@@ -167,6 +167,7 @@ index 6ff3b80..7890981 100644
 +        OUIL_PostCloseClear(I_VideoBuffer, SCREENWIDTH, SCREENHEIGHT);
 +        OUIL_PaintHint(I_VideoBuffer, SCREENWIDTH, SCREENHEIGHT, palette);
 +        OUIL_PaintCompass(I_VideoBuffer, SCREENWIDTH, SCREENHEIGHT, palette);
++        OUIL_PaintHudCorner(I_VideoBuffer, SCREENWIDTH, SCREENHEIGHT, palette);
 +    }
 +    // Fulfil queued captures from the composed frame, before present
 +    OUIL_CaptureQueued(I_VideoBuffer, SCREENWIDTH, SCREENHEIGHT, palette);
