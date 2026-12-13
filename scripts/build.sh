@@ -15,7 +15,7 @@ rm -f "$SRC/src/doom/ouil_game.c" "$SRC/src/doom/ouil_game.h"
 mkdir -p "$SRC/src/openui"
 cp openui/ouil.c openui/ouil.h openui/ouil_internal.h openui/ouil_render.c \
    openui/ouil_doom.c openui/ouil_doom.h openui/ouil_game.h \
-   openui/font8x8_basic.h \
+   openui/font8x8_basic.h openui/font5x7_basic.h \
    "$SRC/src/openui/"
 # Milestone 2 engine bridge: compiled inside the `doom` library
 # (src/doom/CMakeLists.txt gains it via the hooks patch) with

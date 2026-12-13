@@ -61,16 +61,38 @@ void OUIL_PaintCompass(unsigned char *vbuf, int w, int h,
 #define OUIL_INSET_W 288
 #define OUIL_INSET_H 152
 
-/* IRIS corner HUD rect (top-right): 150x74 at (152,16), ending at
- * x=302 -- inside the inner 3D viewport (the static marble border
- * starts at x=304), so dismissing a card can never strand black
- * pixels on the border. Leaves the weapon and the status bar
- * (y=168..199) fully unobstructed; the waypoint compass strip
- * stays at y=2..13. */
-#define OUIL_HUD_X 152
-#define OUIL_HUD_Y 16
-#define OUIL_HUD_W 150
-#define OUIL_HUD_H 74
+/* IRIS mini-HUD rect (top-right, Milestone 4): 118x38 max,
+ * anchored strictly INSIDE the 3D viewport every frame: right
+ * edge = viewwindowx + scaledviewwidth - 4 (so x = right - 118),
+ * y = viewwindowy + 4 (below the compass strip when one is
+ * active). At default screenblocks the viewport is inset by the
+ * green stone border, so anchoring to the framebuffer edges
+ * (the old fixed 190,14) bled onto that border and left residue
+ * on dismiss. The painted height auto-tightens to the actual
+ * card content (typically 20-30px, no chrome header), leaving
+ * zero wasted space and no overlap with the crosshair or the
+ * DOOM status bar (y=168..199). The constants below are the
+ * headless-test fallback anchor (scaledviewwidth == 0):
+ * viewport (14,10,292) -> card at (184,14,118,38), radar at
+ * (18,14,44,44) -- all strictly inside the 320x200 frame. */
+#define OUIL_HUD_X 184
+#define OUIL_HUD_Y 14
+#define OUIL_HUD_W 118
+#define OUIL_HUD_H 38
+
+/* Threat/motion radar rect (top-left, Milestone 4): translucent
+ * 44x44 anchored at (viewwindowx+4, viewwindowy+4) inside the
+ * 3D viewport (fallback (18,14) headless), player-heading-
+ * relative, ON by default, toggleable with 'R'/@ToggleRadar. */
+#define OUIL_RADAR_X 18
+#define OUIL_RADAR_Y 14
+#define OUIL_RADAR_W 44
+#define OUIL_RADAR_H 44
+
+/* Paint the threat radar (HUD mode, when radar_on). Translucent
+ * colormaps backing, steel hairline, up chevron, 2x2 blips. */
+void OUIL_PaintRadar(unsigned char *vbuf, int w, int h,
+                     const void *palette_rgba);
 
 /* Paint the IRIS corner HUD card (HUD mode, when a card is visible)
  * into the top-right rect. Called every frame while closed. */

@@ -32,3 +32,5 @@ cc -std=c99 -Wall -Ibuild/test-adapter -Iopenui $SDL2_CFLAGS \
    tests/test_adapter.c openui/ouil_game.c \
    openui/ouil.c openui/ouil_render.c -lm -o build/test-adapter/test_adapter
 ./build/test-adapter/test_adapter 2>/dev/null
+# iris voice intent/OpenUI generation tests (stdlib only, offline)
+python3 tests/test_voice.py

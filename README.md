@@ -14,6 +14,7 @@ overlay, no commercial assets.
 ```sh
 scripts/demo.sh          # build (pinned deps) + IRIS HUD in E1M1 (non-blocking)
 scripts/demo.sh tokyo    # the original Tokyo weekend replay demo (modal)
+scripts/demo.sh voice    # hands-free local Whisper voice companion ("Iris, ...")
 scripts/demo.sh auto     # headless evidence run -> build/shots/*.ppm
 cat demo/tactical.openui | scripts/demo.sh live
 scripts/ask.sh "get me to safety" | scripts/demo.sh live   # LLM bridge (needs API key env)
@@ -25,29 +26,40 @@ Python 3 (fixture runner), and network access for the pinned fetches
 in `scripts/fetch-deps.sh`. Everything else is fetched into `build/`
 (gitignored); nothing is installed system-wide.
 
-By default the demo launches straight into E1M1 with **IRIS**, an
-event-driven non-blocking corner HUD (Milestone 3): gameplay events
-(level start, low health, low ammo, weapon/key pickups, kill
-milestones) stream compact OpenUI Lang cards into a 150x74 top-right
-rect at ~2400 B/s while WASD, firing, turning and mouse look pass
-straight through to DOOM. Press **F** (or F9) to run the card's
-primary action (`@TrackTarget`/`@EquipWeapon`), `` ` `` to dismiss
-or summon a card; cards auto-dismiss after ~5 seconds. A tracked
-target keeps the live waypoint compass strip at the top-center at
-35fps, and every event is also written as NDJSON to
-`-openui-events-out` with a refreshed telemetry snapshot. The
-blocking modal visor is still available with `-openui-modal`
-(`scripts/demo.sh tokyo`): press `` ` `` or F9 to toggle it, arrows
-+ Enter drive every control, and a successful equip/target pick
-closes it back to pure gameplay.
+By default the demo launches straight into E1M1 with **IRIS**
+(Milestone 4): a silent-by-default, truly translucent mini-HUD.
+Level-start, low-health/ammo, weapon-pickup and kill-milestone
+events are only logged (NDJSON + telemetry) -- they never pop up
+over the status bar. What does appear: a compact crimson **FLANK**
+strip when an alerted monster is behind you within 14m, the
+translucent top-center waypoint compass for a tracked target, and
+a 44x44 **threat radar** top-left (on by default, **R** or
+`@ToggleRadar` toggles) with colour-coded blips for monsters,
+medkits, keys/exit and ammo. Cards render in a 5x7 font into a
+118-wide top-right rect anchored inside the 3D viewport whose
+`OUIL_P_GLASS` backs darken the 3D
+scene through the engine colormaps (outside pixels stay fully
+see-through) while WASD, firing, turning and mouse look pass
+straight through. Press **F** (or F9) for a card's primary action,
+`` ` `` to dismiss/summon a card on demand; cards auto-dismiss
+after ~5s (FLANK ~3.5s). `scripts/demo.sh voice` pipes the local
+Whisper companion (`uv run scripts/iris_voice.py`, PEP 723) into
+the game: say *"Iris, where's the medkit?"*, *"Iris, switch to
+shotgun"* or *"Iris, hide radar"* and Iris answers with a compact
+card plus an immediate `@TrackTarget`/`@EquipWeapon`/
+`@ToggleRadar` action line. The blocking modal visor is still
+available with `-openui-modal` (`scripts/demo.sh tokyo`): press
+`` ` `` or F9 to toggle it, arrows + Enter drive every control,
+and a successful equip/target pick closes it back to gameplay.
 
 ## Layout
 
 - `openui/` — the client: parser/evaluator (`ouil.c`), layout and
   palette painter (`ouil_render.c`), public-domain 8×8 font
-  (`font8x8_basic.h`), DOOM adapter (`ouil_doom.c`), and the engine
-  telemetry/action bridge (`ouil_game.h`/`.c`, compiled in the
-  `doom` library).
+  (`font8x8_basic.h`) + 5x7 mini-HUD font (`font5x7_basic.h`),
+  DOOM adapter (`ouil_doom.c`), and the engine telemetry/action
+  bridge (`ouil_game.h`/`.c`, compiled in the `doom` library).
+  `scripts/iris_voice.py` is the optional local voice companion.
 - `patches/chocolate-hooks.patch` — the hook set applied to
   pinned Chocolate Doom 3.1.1 at build time (see `docs/DESIGN.md`).
 - `demo/tactical.openui` — the Tactical Visor program (default);
@@ -68,11 +80,12 @@ closes it back to pure gameplay.
   library functions, which this client deliberately does not offer).
   Run `scripts/test.sh` to reproduce.
 - Real engine: `scripts/demo.sh auto` builds and runs the patched
-  binary headless against Freedoom and captures 5 IRIS frames
-  (`build/shots/`): the sector brief mid-stream over live E1M1, the
-  complete brief card, a synthetic low-health triage card, pure
-  gameplay with the medkit waypoint compass after pressing F, and a
-  synthetic weapon-pickup card — status bar intact in every frame.
+  binary headless against Freedoom and captures 5 Milestone-4
+  frames (`build/shots/`): clean gameplay + translucent radar, a
+  synthetic crimson FLANK strip, a voice-nav card with the compass
+  locked on the medkit, a voice-threat card, and clean gameplay
+  again with the radar toggled off — zero residue, status bar
+  intact in every frame.
 
 ## Licences
 
