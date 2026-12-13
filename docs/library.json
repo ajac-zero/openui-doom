@@ -2,33 +2,94 @@
   "id": "doomui",
   "version": "1.0.0",
   "root": "Stack",
-  "notes": "Native LibrarySpec subset implemented by openui/ouil.c. Prop order is positional, per the OpenUI prompt spec. Shared components follow the official fixture library (spec/fixtures/1.0/library.json); Header, TextContent, Separator, BarChart, Series and FormControl are documented extensions drawn from the reference react-ui library. Button gains the fixture library's fourth 'share' prop. Custom actions declared: CopyToClipboard, plus the Milestone 2 game bridge actions EquipWeapon, TrackTarget, ToggleAutomap and CloseVisor (dispatched by the DOOM adapter to OUIL_GameExec; see openui/ouil_game.h). Live engine telemetry binds to $game_* state variables declared by the program.",
+  "notes": "Native LibrarySpec subset implemented by openui/ouil.c. Prop order is positional, per the OpenUI prompt spec. Shared components follow the official fixture library (spec/fixtures/1.0/library.json); Header, TextContent, Separator, BarChart, Series and FormControl are documented extensions drawn from the reference react-ui library. Button gains the fixture library's fourth 'share' prop. Custom actions declared: CopyToClipboard, plus the Milestone 2/4 game bridge actions EquipWeapon, TrackTarget, ToggleAutomap, ToggleRadar and CloseVisor (dispatched by the DOOM adapter to OUIL_GameExec; see openui/ouil_game.h). Row (horizontal Stack) and Progress (labelled value/max bar) are documented extensions drawn from the voice companion's compact cards. Live engine telemetry binds to $game_* state variables declared by the program.",
   "components": {
-    "Stack":       {"signature": "Stack(children: any[], direction?: \"row\" | \"column\")"},
-    "Card":        {"signature": "Card(title: string, children?: any[])"},
-    "Header":      {"signature": "Header(title: string, subtitle?: string)"},
-    "Text":        {"signature": "Text(text: string, variant?: \"body\" | \"heading\")"},
-    "TextContent": {"signature": "TextContent(text: string)"},
-    "Tag":         {"signature": "Tag(text: string, color?: \"gray\" | \"green\" | \"red\" | \"pink\" | \"cyan\" | \"gold\" | \"blue\")"},
-    "Metric":      {"signature": "Metric(label: string, value: number | string)"},
-    "Button":      {"signature": "Button(label: string, action?: ActionExpression, variant?: \"primary\" | \"secondary\", share?: @CopyToClipboard | @OpenUrl)"},
-    "Separator":   {"signature": "Separator()"},
-    "BarChart":    {"signature": "BarChart(labels: string[], series: any[], variant?: \"grouped\" | \"stacked\", height?: number)"},
-    "Series":      {"signature": "Series(category: string, values: number[])"},
-    "Table":       {"signature": "Table(columns: any[])"},
-    "Col":         {"signature": "Col(label: string, data?: any[])"},
-    "Form":        {"signature": "Form(name: string, children: any[])"},
-    "FormControl": {"signature": "FormControl(label: string, control: any)"},
-    "Input":       {"signature": "Input(name: string, placeholder?: string, value?: $binding<string>, rules?: {})"},
-    "Select":      {"signature": "Select(name: string, items: any[], value?: $binding<string>)"},
-    "SelectItem":  {"signature": "SelectItem(value: string, label: string)"}
+    "Stack": {
+      "signature": "Stack(children: any[], direction?: \"row\" | \"column\")"
+    },
+    "Card": {
+      "signature": "Card(title: string, children?: any[])"
+    },
+    "Header": {
+      "signature": "Header(title: string, subtitle?: string)"
+    },
+    "Text": {
+      "signature": "Text(text: string, variant?: \"body\" | \"heading\")"
+    },
+    "TextContent": {
+      "signature": "TextContent(text: string)"
+    },
+    "Tag": {
+      "signature": "Tag(text: string, color?: \"gray\" | \"green\" | \"red\" | \"pink\" | \"cyan\" | \"gold\" | \"blue\")"
+    },
+    "Metric": {
+      "signature": "Metric(label: string, value: number | string)"
+    },
+    "Button": {
+      "signature": "Button(label: string, action?: ActionExpression, variant?: \"primary\" | \"secondary\", share?: @CopyToClipboard | @OpenUrl)"
+    },
+    "Separator": {
+      "signature": "Separator()"
+    },
+    "BarChart": {
+      "signature": "BarChart(labels: string[], series: any[], variant?: \"grouped\" | \"stacked\", height?: number)"
+    },
+    "Series": {
+      "signature": "Series(category: string, values: number[])"
+    },
+    "Table": {
+      "signature": "Table(columns: any[])"
+    },
+    "Col": {
+      "signature": "Col(label: string, data?: any[])"
+    },
+    "Form": {
+      "signature": "Form(name: string, children: any[])"
+    },
+    "FormControl": {
+      "signature": "FormControl(label: string, control: any)"
+    },
+    "Input": {
+      "signature": "Input(name: string, placeholder?: string, value?: $binding<string>, rules?: {})"
+    },
+    "Select": {
+      "signature": "Select(name: string, items: any[], value?: $binding<string>)"
+    },
+    "SelectItem": {
+      "signature": "SelectItem(value: string, label: string)"
+    },
+    "Row": {
+      "signature": "Row(children: any[])"
+    },
+    "Progress": {
+      "signature": "Progress(label: string, value: number, max?: number)"
+    }
   },
   "functions": {},
   "actions": {
-    "CopyToClipboard": {"signature": "CopyToClipboard(text: string)", "description": "Host receives a custom event; the DOOM port logs it (no clipboard access)."},
-    "EquipWeapon": {"signature": "EquipWeapon(weapon: \"fist\" | \"pistol\" | \"shotgun\" | \"chaingun\" | \"rocket\" | \"plasma\" | \"bfg\" | \"chainsaw\" | \"ssg\")", "description": "Host validates ownership and switches the player's pending weapon; success closes the visor."},
-    "TrackTarget": {"signature": "TrackTarget(target: \"exit\" | \"key\" | \"medkit\" | \"enemy\" | \"none\")", "description": "Sets the persistent HUD waypoint compass target; a non-none target closes the visor."},
-    "ToggleAutomap": {"signature": "ToggleAutomap()", "description": "Toggles the DOOM automap cleanly."},
-    "CloseVisor": {"signature": "CloseVisor()", "description": "Closes the visor and restores game input (status bar refreshed)."}
+    "CopyToClipboard": {
+      "signature": "CopyToClipboard(text: string)",
+      "description": "Host receives a custom event; the DOOM port logs it (no clipboard access)."
+    },
+    "EquipWeapon": {
+      "signature": "EquipWeapon(weapon: \"fist\" | \"pistol\" | \"shotgun\" | \"chaingun\" | \"rocket\" | \"plasma\" | \"bfg\" | \"chainsaw\" | \"ssg\")",
+      "description": "Host validates ownership and switches the player's pending weapon; success closes the visor."
+    },
+    "TrackTarget": {
+      "signature": "TrackTarget(target: \"exit\" | \"key\" | \"medkit\" | \"enemy\" | \"none\")",
+      "description": "Sets the persistent HUD waypoint compass target; a non-none target closes the visor."
+    },
+    "ToggleAutomap": {
+      "signature": "ToggleAutomap()",
+      "description": "Toggles the DOOM automap cleanly."
+    },
+    "CloseVisor": {
+      "signature": "CloseVisor()",
+      "description": "Closes the visor and restores game input (status bar refreshed)."
+    },
+    "ToggleRadar": {
+      "signature": "ToggleRadar()",
+      "description": "Flips the Milestone-4 threat radar on/off; also bound to the R key in HUD mode."
+    }
   }
 }

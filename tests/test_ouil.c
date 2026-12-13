@@ -10,6 +10,7 @@
 
 #include "ouil.h"
 #include "ouil_internal.h"
+#include "font5x7_basic.h"
 
 static int checks = 0, failures = 0;
 
@@ -608,12 +609,12 @@ static void test_rendered_frames(void) {
 /* --- IRIS HUD mode (Milestone 3) ----------------------------------- */
 
 static const char *HUD_CARDS[][4] = {
-    {"SECTOR BRIEF", "E1M1 - 19 FOES", "EXIT 59m", "[F] TRACK EXIT"},
-    {"TRIAGE", "HP 28%", "MEDKIT 13m", "[F] TRACK MEDKIT"},
+    {"SECTOR BRIEF", "19 FOES EXIT 59m", NULL, "[F] TRACK EXIT"},
+    {"TRIAGE", "HP 28% MEDKIT 13m", NULL, "[F] TRACK MEDKIT"},
     {"WEAPON READY", "SHOTGUN ACQUIRED", NULL, "[F] EQUIP SHOTGUN"},
     {"LOW AMMO", "BACKUP SHOTGUN", NULL, "[F] EQUIP SHOTGUN"},
-    {"KEY ACQUIRED", "BLUE KEY - EXIT 9m", NULL, "[F] TRACK EXIT"},
-    {"RECON", "KILLS 5/10", "5 LEFT", "[F] TRACK EXIT"}
+    {"KEY ACQUIRED", "BLUE KEY EXIT 9m", NULL, "[F] TRACK EXIT"},
+    {"RECON", "KILLS 5/10", NULL, "[F] TRACK EXIT"}
 };
 
 static void test_hud_mode(void) {
@@ -638,19 +639,19 @@ static void test_hud_mode(void) {
           "HUD button label intact");
     CHECK(ouil_focus_rect(o, &x0, &y0, &x1, &y1), "HUD button rect available");
     CHECK(x0 >= 0 && y0 >= 0 && x1 <= OUIL_HUD_W && y1 <= OUIL_HUD_H,
-          "HUD button fits 150x74 with no clipping");
-    for (i = 0; i < 150 * 74; i++) {
-        int x = i % 150, y = i / 150;
-        if (x >= 3 && x < 10 && y >= 2 && y < 9 && fb[i] == OUIL_P_PINK)
+          "HUD button fits 124x38 with no clipping");
+    for (i = 0; i < OUIL_HUD_W * OUIL_HUD_H; i++) {
+        int x = i % OUIL_HUD_W, y = i / OUIL_HUD_W;
+        if (x >= 3 && x < 10 && y >= 0 && y < 7 && fb[i] == OUIL_P_PINK)
             pink++;
-        if (y == 70 && fb[i] == OUIL_P_PANEL2) panel_row++;
+        if (y == OUIL_HUD_H - 1 && fb[i] == OUIL_P_PANEL2) panel_row++;
     }
     CHECK(pink >= 40, "IRIS header square glyph painted");
     CHECK(panel_row < 150, "no modal bottom help footer in HUD mode");
     CHECK(contains(tree_of(o), "SECTOR BRIEF"), "HUD tree has badge text");
     ouil_free(o);
 
-    /* every spec card shape fits the 150x74 HUD unclipped */
+    /* every spec card shape fits the 124x38 HUD unclipped */
     for (c = 0; c < 6; c++) {
         char prog[512];
         ouil_t *h = ouil_new();
@@ -676,7 +677,7 @@ static void test_hud_mode(void) {
         CHECK((int)strlen(HUD_CARDS[c][1]) <= 18 &&
               (!HUD_CARDS[c][2] || (int)strlen(HUD_CARDS[c][2]) <= 18) &&
               (int)strlen(HUD_CARDS[c][3]) <= 18,
-              "spec card lines fit 18 chars (no wrap)");
+              "spec card lines fit 18 chars (one 5x7 line)");
         feed_str(h, prog);
         ouil_end_stream(h);
         ouil_render(h, fb, OUIL_HUD_W, OUIL_HUD_H);
@@ -685,7 +686,7 @@ static void test_hud_mode(void) {
               "spec card button intact in HUD");
         CHECK(ouil_focus_rect(h, &bx0, &by0, &bx1, &by1) &&
               bx0 >= 0 && by0 >= 0 && bx1 <= OUIL_HUD_W && by1 <= OUIL_HUD_H,
-              "spec card button rect inside 150x74");
+              "spec card button rect inside 124x38");
         ouil_free(h);
     }
 
@@ -694,6 +695,145 @@ static void test_hud_mode(void) {
     ouil_set_hud_mode(o, 1);
     ouil_set_hud_mode(o, 0);
     CHECK(!ouil_hud_mode(o), "HUD mode toggles off");
+    ouil_free(o);
+}
+
+/* Milestone 4: 5x7 font table, OUIL_P_GLASS/OUIL_P_TRANSPARENT
+ * sentinels, HUD-only translucency, and @ToggleRadar known action. */
+static int tag_span(const unsigned char *fb, int w, int h) {
+    int x, y, lo = w, hi = -1;
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++)
+            if (fb[y * w + x] == OUIL_P_RED) {
+                if (x < lo) lo = x;
+                if (x > hi) hi = x;
+            }
+    return hi >= lo ? hi - lo + 1 : 0;
+}
+
+static void test_hud_translucency_and_font(void) {
+    static unsigned char fb[OUIL_HUD_W * OUIL_HUD_H];
+    static unsigned char fb2[OUIL_HUD_W * OUIL_HUD_H];
+    ouil_t *o;
+    int i, glass = 0, transp = 0, modal_bad = 0;
+    int code, any;
+
+    /* font table: 95 glyphs (32..126), space blank, others drawn;
+     * bit order LSB = leftmost column (A row0 ".###." = 0x0E) */
+    CHECK(font5x7_basic[' ' - 32][0] == 0 && font5x7_basic[' ' - 32][6] == 0,
+          "5x7 space glyph is blank");
+    CHECK(font5x7_basic['A' - 32][0] == 0x0E,
+          "5x7 'A' top row bits LSB-left");
+    CHECK(((font5x7_basic['I' - 32][0] >> 2) & 1) == 1 &&
+          ((font5x7_basic['I' - 32][0] >> 0) & 1) == 0,
+          "5x7 'I' serif bits in expected columns");
+    for (code = 33; code <= 126; code++) {
+        int r;
+        any = 0;
+        for (r = 0; r < 7; r++) if (font5x7_basic[code - 32][r]) any = 1;
+        CHECK(any, "every printable 5x7 glyph is drawn");
+        if (!any) break;
+    }
+
+    /* HUD render: transparent outside, GLASS card backs, crisp text */
+    o = ouil_new();
+    ouil_set_hud_mode(o, 1);
+    ouil_set_mode(o, "EVENT");
+    feed_str(o,
+        "root = Stack([badge, line1, act])\n"
+        "badge = Tag(\"SECTOR BRIEF\", \"gold\")\n"
+        "line1 = Text(\"19 FOES EXIT 59m\")\n"
+        "act = Button(\"[F] TRACK EXIT\", @TrackTarget(\"exit\"), \"primary\")\n");
+    ouil_end_stream(o);
+    ouil_render(o, fb, OUIL_HUD_W, OUIL_HUD_H);
+    for (i = 0; i < OUIL_HUD_W * OUIL_HUD_H; i++) {
+        if (fb[i] == OUIL_P_GLASS) glass++;
+        if (fb[i] == OUIL_P_TRANSPARENT) transp++;
+    }
+    CHECK(transp > 1000, "HUD buffer starts fully transparent outside cards");
+    CHECK(glass > 200, "HUD card/chrome backs paint OUIL_P_GLASS");
+    CHECK(ouil_interactive_count(o) == 1, "translucent card still registers button");
+
+    /* sentinels are exactly the contracted values */
+    CHECK(OUIL_P_GLASS == 254 && OUIL_P_TRANSPARENT == 255,
+          "GLASS=254 TRANSPARENT=255 sentinels");
+    ouil_free(o);
+
+    /* modal render of the same shape: no sentinels, opaque BG back */
+    o = ouil_new();
+    ouil_set_hud_mode(o, 0);
+    feed_str(o,
+        "root = Stack([badge, line1, act])\n"
+        "badge = Tag(\"SECTOR BRIEF\", \"gold\")\n"
+        "line1 = Text(\"19 FOES EXIT 59m\")\n"
+        "act = Button(\"[F] TRACK EXIT\", @TrackTarget(\"exit\"), \"primary\")\n");
+    ouil_end_stream(o);
+    ouil_render(o, fb2, OUIL_HUD_W, OUIL_HUD_H);
+    for (i = 0; i < OUIL_HUD_W * OUIL_HUD_H; i++)
+        if (fb2[i] == OUIL_P_GLASS || fb2[i] == OUIL_P_TRANSPARENT) modal_bad++;
+    CHECK(modal_bad == 0, "modal mode never emits translucency sentinels");
+    CHECK(fb2[OUIL_HUD_W * OUIL_HUD_H - 1] == OUIL_P_BG ||
+          fb2[0] == OUIL_P_PANEL2, "modal frame keeps opaque chrome");
+    ouil_free(o);
+
+    /* 5x7 cell is narrower than 8x8: same red Tag spans less in HUD */
+    {
+        ouil_t *h = ouil_new();
+        ouil_set_hud_mode(h, 1);
+        feed_str(h, "root = Tag(\"WWWW\", \"red\")\n");
+        ouil_end_stream(h);
+        ouil_render(h, fb, OUIL_HUD_W, OUIL_HUD_H);
+        ouil_free(h);
+        h = ouil_new();
+        ouil_set_hud_mode(h, 0);
+        feed_str(h, "root = Tag(\"WWWW\", \"red\")\n");
+        ouil_end_stream(h);
+        ouil_render(h, fb2, OUIL_HUD_W, OUIL_HUD_H);
+        ouil_free(h);
+        CHECK(tag_span(fb, OUIL_HUD_W, OUIL_HUD_H) > 0 &&
+              tag_span(fb, OUIL_HUD_W, OUIL_HUD_H) <
+              tag_span(fb2, OUIL_HUD_W, OUIL_HUD_H),
+              "5x7 HUD text is narrower than modal 8x8 text");
+    }
+
+    /* @ToggleRadar is a known custom action (no diagnostics) */
+    o = ouil_new();
+    ouil_set_hud_mode(o, 1);
+    feed_str(o,
+        "root = Button(\"RADAR\", @ToggleRadar())\n");
+    ouil_end_stream(o);
+    ouil_render(o, fb, OUIL_HUD_W, OUIL_HUD_H);
+    CHECK(ouil_interactive_count(o) == 1, "ToggleRadar button registered");
+    if (ouil_interactive_count(o) == 1) ouil_activate(o, 0);
+    CHECK(ouil_last_event(o) && strstr(ouil_last_event(o), "custom\tToggleRadar") != NULL,
+          "@ToggleRadar activates as custom host event");
+    {
+        int bad = 0, e;
+        for (e = 0; e < ouil_error_count(o); e++)
+            if (strstr(ouil_error_line(o, e), "ToggleRadar")) bad = 1;
+        CHECK(!bad, "@ToggleRadar produces no unknown-function diagnostic");
+    }
+    ouil_free(o);
+
+    /* Progress + Row extensions render in HUD without diagnostics */
+    o = ouil_new();
+    ouil_set_hud_mode(o, 1);
+    feed_str(o,
+        "root = Stack([badge, row, act])\n"
+        "badge = Tag(\"THREAT\", \"red\")\n"
+        "row = Row([txt, hp])\n"
+        "txt = TextContent(\"8m BEHIND\")\n"
+        "hp = Progress(\"HP 63\", 63, 100)\n"
+        "act = Button(\"[F] TRACK\", @TrackTarget(\"enemy\"), \"primary\")\n");
+    ouil_end_stream(o);
+    ouil_render(o, fb, OUIL_HUD_W, OUIL_HUD_H);
+    CHECK(ouil_interactive_count(o) == 1, "Row/Progress card registers its button");
+    {
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        CHECK(ouil_focus_rect(o, &x0, &y0, &x1, &y1) &&
+              x0 >= 0 && y0 >= 0 && x1 <= OUIL_HUD_W && y1 <= OUIL_HUD_H,
+              "Row/Progress card button fits 124x38");
+    }
     ouil_free(o);
 }
 
@@ -716,6 +856,7 @@ int main(void) {
     test_host_setters_and_game_actions();
     test_rendered_frames();
     test_hud_mode();
+    test_hud_translucency_and_font();
     printf("checks=%d failures=%d\n", checks, failures);
     return failures > 200 ? 200 : failures;
 }

@@ -57,6 +57,7 @@ const char *OUIL_GameEventName(ouil_game_event_type_t type) {
         case OUIL_EV_WEAPON_PICKUP: return "WEAPON_PICKUP";
         case OUIL_EV_KEY_PICKUP: return "KEY_PICKUP";
         case OUIL_EV_KILL_MILESTONE: return "KILL_MILESTONE";
+        case OUIL_EV_FLANK: return "FLANK";
         default: return "NONE";
     }
 }
@@ -90,6 +91,7 @@ static int ev_started;
 static int ev_prev_in_level;
 static int ev_cd_hp;
 static int ev_cd_ammo;
+static int ev_cd_flank;
 static int ev_ms50_done;
 static int ev_ms100_done;
 static ouil_game_event_t ev_queue[8];
@@ -102,6 +104,7 @@ void OUIL_GameResetEvents(void) {
     ev_prev_in_level = 0;
     ev_cd_hp = 0;
     ev_cd_ammo = 0;
+    ev_cd_flank = 0;
     ev_ms50_done = 0;
     ev_ms100_done = 0;
     ev_queue_len = 0;
@@ -146,6 +149,7 @@ int OUIL_GamePollEvent(const ouil_game_state_t *cur,
     if (!cur) return OUIL_EV_NONE;
     if (ev_cd_hp > 0) ev_cd_hp--;
     if (ev_cd_ammo > 0) ev_cd_ammo--;
+    if (ev_cd_flank > 0) ev_cd_flank--;
 
     if (!cur->in_level) {
         ev_prev = *cur;
@@ -173,6 +177,20 @@ int OUIL_GamePollEvent(const ouil_game_state_t *cur,
 
     if (!suppress) {
         int i;
+        /* FLANK (Milestone 4, checked first so it pops promptly):
+         * an alerted living monster behind the player within 14m.
+         * The engine scan pre-filters alerted (target != NULL) living
+         * monsters into flank_*; the bearing/distance re-check here
+         * keeps the pure detector honest for stub states too. */
+        if (ev_cd_flank == 0 && cur->flank_count > 0 &&
+            cur->flank_dist_m <= OUIL_FLANK_MAX_DIST_M &&
+            (cur->flank_bearing >= OUIL_FLANK_MIN_BEARING ||
+             cur->flank_bearing <= -OUIL_FLANK_MIN_BEARING)) {
+            ev_push(OUIL_EV_FLANK, "FLANK", "enemy",
+                    cur->flank_dist_m, cur->flank_bearing);
+            ev_cd_flank = OUIL_EV_FLANK_COOLDOWN_TICS;
+        }
+        {
         int new_weapons = cur->weapons_owned & ~ev_prev.weapons_owned;
         for (i = 0; i < 9; i++) {
             if (new_weapons & (1 << i))
@@ -226,6 +244,7 @@ int OUIL_GamePollEvent(const ouil_game_state_t *cur,
                 ev_ms50_done = 1;
             }
         }
+        }
     }
 
     ev_prev = *cur;
@@ -277,16 +296,29 @@ int OUIL_GameBuildEventCard(const ouil_game_event_t *ev,
     badge[0] = color[0] = l1[0] = l2[0] = btn[0] = actline[0] = 0;
 
     switch (ev->type) {
+        case OUIL_EV_FLANK: {
+            /* compact crimson strip: "BEHIND 8m <<" (arrow side by
+             * bearing sign); the button tracks the hostile */
+            int dist = ev->value > 0 ? ev->value : st->flank_dist_m;
+            int bearing = ev->aux != 0 ? ev->aux : st->flank_bearing;
+            ev_copy(badge, sizeof(badge), "FLANK");
+            ev_copy(color, sizeof(color), "red");
+            snprintf(l1, sizeof(l1), "BEHIND %dm %s", dist,
+                     bearing >= 0 ? ">>" : "<<");
+            ev_copy(btn, sizeof(btn), "[F] TRACK");
+            snprintf(actline, sizeof(actline),
+                     "@TrackTarget(\"enemy\")");
+            break;
+        }
         case OUIL_EV_LEVEL_START:
             ev_copy(badge, sizeof(badge), "SECTOR BRIEF");
             ev_copy(color, sizeof(color), "gold");
-            snprintf(l1, sizeof(l1), "%s - %d FOES", mapname,
-                     st->total_kills);
             if (st->exit_target.found)
-                snprintf(l2, sizeof(l2), "EXIT %dm", st->exit_target.dist);
+                snprintf(l1, sizeof(l1), "%d FOES EXIT %dm",
+                         st->total_kills, st->exit_target.dist);
             else
-                ev_copy(l2, sizeof(l2), "EXIT ?m");
-            has_l2 = 1;
+                snprintf(l1, sizeof(l1), "%d FOES EXIT ?m",
+                         st->total_kills);
             ev_copy(btn, sizeof(btn), "[F] TRACK EXIT");
             snprintf(actline, sizeof(actline),
                      "@TrackTarget(\"exit\")");
@@ -294,22 +326,12 @@ int OUIL_GameBuildEventCard(const ouil_game_event_t *ev,
         case OUIL_EV_LOW_HEALTH:
             ev_copy(badge, sizeof(badge), "TRIAGE");
             ev_copy(color, sizeof(color), "red");
-            if (st->nearest_medkit.found) {
-                char tmp[40];
-                snprintf(tmp, sizeof(tmp), "HP %d%% - MEDKIT %dm",
+            if (st->nearest_medkit.found)
+                snprintf(l1, sizeof(l1), "HP %d%% MEDKIT %dm",
                          st->health, st->nearest_medkit.dist);
-                if ((int)strlen(tmp) <= 18) {
-                    ev_copy(l1, sizeof(l1), tmp);
-                } else {
-                    snprintf(l1, sizeof(l1), "HP %d%%", st->health);
-                    snprintf(l2, sizeof(l2), "MEDKIT %dm",
-                             st->nearest_medkit.dist);
-                    has_l2 = 1;
-                }
-            } else {
-                snprintf(l1, sizeof(l1), "HP %d%% - NO MEDKIT",
+            else
+                snprintf(l1, sizeof(l1), "HP %d%% NO MEDKIT",
                          st->health);
-            }
             ev_copy(btn, sizeof(btn), "[F] TRACK MEDKIT");
             snprintf(actline, sizeof(actline),
                      "@TrackTarget(\"medkit\")");
@@ -330,14 +352,7 @@ int OUIL_GameBuildEventCard(const ouil_game_event_t *ev,
                 int wi = ev_weapon_index_by_display(d);
                 eq = wi >= 0 ? ev_weapon_equip[wi] : "pistol";
             }
-            {
-                int rw = st->ready_weapon;
-                const char *rd = (rw >= 0 && rw < 9)
-                                     ? ev_weapon_display[rw] : "PISTOL";
-                snprintf(l1, sizeof(l1), "%s LOW", rd);
-            }
-            snprintf(l2, sizeof(l2), "BACKUP %s", d);
-            has_l2 = 1;
+            snprintf(l1, sizeof(l1), "BACKUP %s", d);
             card_equip_label(btn, sizeof(btn), d);
             snprintf(actline, sizeof(actline),
                      "@EquipWeapon(\"%s\")", eq);
@@ -365,20 +380,18 @@ int OUIL_GameBuildEventCard(const ouil_game_event_t *ev,
             ev_copy(badge, sizeof(badge), "KEY ACQUIRED");
             ev_copy(color, sizeof(color), "gold");
             if (st->exit_target.found)
-                snprintf(tmp, sizeof(tmp), "%s - EXIT %dm", d,
+                snprintf(tmp, sizeof(tmp), "%s EXIT %dm", d,
                          st->exit_target.dist);
             else
-                snprintf(tmp, sizeof(tmp), "%s - EXIT ?m", d);
+                snprintf(tmp, sizeof(tmp), "%s EXIT ?m", d);
             if ((int)strlen(tmp) <= 18) {
                 ev_copy(l1, sizeof(l1), tmp);
+            } else if (st->exit_target.found) {
+                /* long key name: keep name + distance on one line */
+                snprintf(l1, sizeof(l1), "%s %dm", d,
+                         st->exit_target.dist);
             } else {
                 ev_copy(l1, sizeof(l1), d);
-                if (st->exit_target.found)
-                    snprintf(l2, sizeof(l2), "EXIT %dm",
-                             st->exit_target.dist);
-                else
-                    ev_copy(l2, sizeof(l2), "EXIT ?m");
-                has_l2 = 1;
             }
             ev_copy(btn, sizeof(btn), "[F] TRACK EXIT");
             snprintf(actline, sizeof(actline),
@@ -391,12 +404,6 @@ int OUIL_GameBuildEventCard(const ouil_game_event_t *ev,
             ev_copy(color, sizeof(color), "green");
             snprintf(l1, sizeof(l1), "KILLS %d/%d", st->kills,
                      st->total_kills);
-            {
-                int left = st->total_kills - st->kills;
-                if (left < 0) left = 0;
-                snprintf(l2, sizeof(l2), "%d LEFT", left);
-            }
-            has_l2 = 1;
             ev_copy(btn, sizeof(btn), "[F] TRACK EXIT");
             snprintf(actline, sizeof(actline),
                      "@TrackTarget(\"exit\")");
@@ -420,6 +427,10 @@ int OUIL_GameBuildEventCard(const ouil_game_event_t *ev,
              st->exit_target.found ? st->exit_target.dist : 0);
     card_put(buf, cap, &len, "$game_medkit_dist = %d\n",
              st->nearest_medkit.found ? st->nearest_medkit.dist : 0);
+    card_put(buf, cap, &len, "$game_flank_dist = %d\n",
+             st->flank_count > 0 ? st->flank_dist_m : 0);
+    card_put(buf, cap, &len, "$game_enemy_dist = %d\n",
+             st->nearest_enemy.found ? st->nearest_enemy.dist : 0);
     if (has_l2) {
         card_put(buf, cap, &len,
                  "root = Stack([badge, line1, line2, act])\n");
@@ -466,6 +477,10 @@ enum {
 };
 
 static int tracked_kind = OUIL_TRACK_NONE;
+
+/* Threat radar toggle (default ON); flipped by @ToggleRadar / 'R'
+ * through OUIL_GameExec and mirrored into every state snapshot. */
+static int radar_on_flag = 1;
 
 /* scan cache: recompute at most every OUIL_SCAN_TICS tics */
 #define OUIL_SCAN_TICS 4
@@ -523,12 +538,48 @@ static int is_exit_special(short special) {
     return special == 11 || special == 51 || special == 52 || special == 124;
 }
 
+static int is_ammo_sprite(spritenum_t sprite) {
+    switch (sprite) {
+        case SPR_CLIP: case SPR_AMMO: case SPR_ROCK: case SPR_BROK:
+        case SPR_CELL: case SPR_CELP: case SPR_SHEL: case SPR_SBOX:
+        case SPR_BPAK: case SPR_MGUN: case SPR_CSAW: case SPR_LAUN:
+        case SPR_PLAS: case SPR_SHOT: case SPR_SGN2:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+/* Insert a blip keeping the OUIL_MAX_BLIPS nearest (by squared
+ * distance), nearest first. Bounded work per call. */
+static void blip_insert(ouil_game_blip_t *cand, double *cand_d2, int *ncand,
+                        int kind, int dist_m, int bearing, int alert,
+                        double d2) {
+    int i = *ncand;
+    if (i >= OUIL_MAX_BLIPS && d2 >= cand_d2[OUIL_MAX_BLIPS - 1]) return;
+    if (i >= OUIL_MAX_BLIPS) i = OUIL_MAX_BLIPS - 1;
+    while (i > 0 && cand_d2[i - 1] > d2) {
+        cand[i] = cand[i - 1];
+        cand_d2[i] = cand_d2[i - 1];
+        i--;
+    }
+    cand[i].kind = kind;
+    cand[i].dist_m = dist_m;
+    cand[i].bearing = bearing;
+    cand[i].alert = alert;
+    cand_d2[i] = d2;
+    if (*ncand < OUIL_MAX_BLIPS) (*ncand)++;
+}
+
 static void scan_now(ouil_game_state_t *out) {
     player_t *pl;
     mobj_t *player_mo;
     double px, py, player_deg;
     thinker_t *th;
     int i;
+    ouil_game_blip_t cand[OUIL_MAX_BLIPS];
+    double cand_d2[OUIL_MAX_BLIPS];
+    int ncand;
 
     memset(out, 0, sizeof(*out));
     if (gamestate != GS_LEVEL) return;
@@ -554,13 +605,18 @@ static void scan_now(ouil_game_state_t *out) {
     out->kills = pl->killcount;
     out->total_kills = totalkills;
     out->enemies_alive = 0;
+    out->radar_on = radar_on_flag;
 
     px = (double)player_mo->x / 65536.0;
     py = (double)player_mo->y / 65536.0;
     player_deg = (double)player_mo->angle * 360.0 / 4294967296.0;
 
+    /* radar candidates (declared with the locals above) reset here */
+    ncand = 0;
+
     {
         double best_key = 1e30, best_med = 1e30, best_enemy = 1e30;
+        double best_flank = 1e30;
         for (th = thinkercap.next; th != &thinkercap; th = th->next) {
             mobj_t *mo;
             double tx, ty, d2;
@@ -590,6 +646,39 @@ static void scan_now(ouil_game_state_t *out) {
                                 tx, ty);
                 }
             }
+            {
+                int bkind = -1, alert = 0;
+                if ((mo->flags & MF_COUNTKILL) && mo->health > 0) {
+                    bkind = OUIL_BLIP_MONSTER;
+                    alert = mo->target != NULL;
+                } else if (is_key_sprite(mo->sprite)) {
+                    bkind = OUIL_BLIP_KEY;
+                } else if (mo->sprite == SPR_MEDI || mo->sprite == SPR_STIM) {
+                    bkind = OUIL_BLIP_MEDKIT;
+                } else if (is_ammo_sprite(mo->sprite)) {
+                    bkind = OUIL_BLIP_AMMO;
+                }
+                if (bkind >= 0) {
+                    int dist_m = (int)(sqrt(d2) / 32.0 + 0.5);
+                    if (dist_m <= OUIL_RADAR_RANGE_M) {
+                        int brg = wrap_bearing(player_deg,
+                            atan2(ty - py, tx - px) * 180.0 / 3.14159265358979);
+                        blip_insert(cand, cand_d2, &ncand, bkind, dist_m,
+                                    brg, alert, d2);
+                        if (bkind == OUIL_BLIP_MONSTER && alert &&
+                            (brg >= OUIL_FLANK_MIN_BEARING ||
+                             brg <= -OUIL_FLANK_MIN_BEARING) &&
+                            dist_m <= OUIL_FLANK_MAX_DIST_M) {
+                            out->flank_count++;
+                            if (d2 < best_flank) {
+                                best_flank = d2;
+                                out->flank_dist_m = dist_m;
+                                out->flank_bearing = brg;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -610,7 +699,20 @@ static void scan_now(ouil_game_state_t *out) {
                 fill_target(&out->exit_target, px, py, player_deg, mx, my);
             }
         }
+        if (out->exit_target.found &&
+            out->exit_target.dist <= OUIL_RADAR_RANGE_M) {
+            blip_insert(cand, cand_d2, &ncand, OUIL_BLIP_KEY,
+                        out->exit_target.dist, out->exit_target.bearing_deg,
+                        0, best);
+        }
     }
+
+    out->nearby_count = ncand;
+    for (i = 0; i < ncand; i++) out->nearby[i] = cand[i];
+    out->nearest_enemy_m = out->nearest_enemy.found ? out->nearest_enemy.dist : 0;
+    out->nearest_enemy_bearing = out->nearest_enemy.found
+                                     ? out->nearest_enemy.bearing_deg
+                                     : 0;
 }
 
 int OUIL_GameSample(ouil_game_state_t *out) {
@@ -666,6 +768,11 @@ int OUIL_GameExec(const char *action, const char *arg) {
         else if (strcmp(arg, "enemy") == 0) tracked_kind = OUIL_TRACK_ENEMY;
         else if (strcmp(arg, "none") == 0) tracked_kind = OUIL_TRACK_NONE;
         else return 0;
+        scan_cache_valid = 0; /* next sample is fresh */
+        return 1;
+    }
+    if (strcmp(action, "ToggleRadar") == 0) {
+        radar_on_flag = !radar_on_flag;
         scan_cache_valid = 0; /* next sample is fresh */
         return 1;
     }

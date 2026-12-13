@@ -86,6 +86,8 @@ int OUIL_GameExec(const char *action, const char *arg) {
              action ? action : "");
     snprintf(stub_exec_arg, sizeof(stub_exec_arg), "%s", arg ? arg : "");
     if (action && strcmp(action, "CloseVisor") == 0) return 2;
+    if (action && strcmp(action, "ToggleRadar") == 0)
+        stub_state.radar_on = !stub_state.radar_on;
     return stub_exec_ret;
 }
 
@@ -124,6 +126,11 @@ static void reset_stub_game(void) {
 
 /* the adapter translation unit under test */
 #include "ouil_doom.c"
+
+/* engine colormaps stub: NULL = dark_lut fallback; tests may point
+ * this at fake_colormaps to verify level-20 compositing exactly */
+lighttable_t *colormaps = NULL;
+static unsigned char fake_colormaps[32 * 256];
 
 /* --- scaffolding ---------------------------------------------------- */
 
@@ -298,6 +305,10 @@ static void reset_adapter_state(void) {
     hud_just_hidden = 0;
     hud_f_held = 0;
     hud_f_consumed = 0;
+    hud_r_held = 0;
+    hud_next_dismiss_tics = OUIL_IRIS_DISMISS_TICS;
+    live_line_len = 0;
+    colormaps = NULL;
     last_live_tic = -1000000;
     events_path[0] = 0;
     telemetry_path[0] = 0;
@@ -786,6 +797,21 @@ static ouil_game_state_t ev_base_state(void) {
     st.exit_target.dist = 59;
     st.nearest_medkit.found = 1;
     st.nearest_medkit.dist = 13;
+    st.nearest_enemy.found = 1;
+    st.nearest_enemy.dist = 12;
+    st.nearest_enemy.bearing_deg = 0;
+    st.nearest_enemy_m = 12;
+    st.nearest_enemy_bearing = 0;
+    st.radar_on = 1;
+    st.nearby_count = 2;
+    st.nearby[0].kind = OUIL_BLIP_MONSTER;
+    st.nearby[0].dist_m = 10;
+    st.nearby[0].bearing = 90;
+    st.nearby[0].alert = 1;
+    st.nearby[1].kind = OUIL_BLIP_MEDKIT;
+    st.nearby[1].dist_m = 13;
+    st.nearby[1].bearing = 0;
+    st.nearby[1].alert = 0;
     return st;
 }
 
@@ -906,6 +932,43 @@ static void test_event_detector(void) {
     st.kills = 5;
     CHECK(poll1(&st, &ev) == OUIL_EV_NONE,
           "no KILL_MILESTONE when total_kills is 0");
+
+    /* FLANK: alerted monster behind within 14m, 6s cooldown */
+    OUIL_GameResetEvents();
+    st = ev_base_state();
+    poll1(&st, &ev); /* drain LEVEL_START baseline */
+    CHECK(poll1(&st, &ev) == OUIL_EV_NONE, "no FLANK without flank fields");
+    st.flank_count = 1;
+    st.flank_dist_m = 8;
+    st.flank_bearing = -170;
+    t = poll1(&st, &ev);
+    CHECK(t == OUIL_EV_FLANK && ev.value == 8 && ev.aux == -170 &&
+          strcmp(ev.arg, "enemy") == 0,
+          "FLANK fires behind at 8m carrying enemy track arg");
+    CHECK(poll1(&st, &ev) == OUIL_EV_NONE, "FLANK cooldown suppresses immediate refire");
+    for (i = 0; i < OUIL_EV_FLANK_COOLDOWN_TICS - 2; i++)
+        poll1(&st, &ev);
+    t = poll1(&st, &ev);
+    CHECK(t == OUIL_EV_FLANK, "FLANK fires again after 6s cooldown");
+    /* bearing/distance gates */
+    OUIL_GameResetEvents();
+    st = ev_base_state();
+    poll1(&st, &ev);
+    st.flank_count = 1;
+    st.flank_dist_m = 8;
+    st.flank_bearing = -100;
+    CHECK(poll1(&st, &ev) == OUIL_EV_NONE, "no FLANK at bearing -100 (not behind)");
+    st.flank_bearing = 115;
+    CHECK(poll1(&st, &ev) == OUIL_EV_FLANK, "FLANK at bearing +115 boundary");
+    OUIL_GameResetEvents();
+    st = ev_base_state();
+    poll1(&st, &ev);
+    st.flank_count = 2;
+    st.flank_dist_m = 20;
+    st.flank_bearing = 180;
+    CHECK(poll1(&st, &ev) == OUIL_EV_NONE, "no FLANK beyond 14m");
+    st.flank_dist_m = 14;
+    CHECK(poll1(&st, &ev) == OUIL_EV_FLANK, "FLANK at 14m boundary");
 }
 
 static int quoted_len_after(const char *buf, const char *marker) {
@@ -992,6 +1055,18 @@ static void test_card_builder(void) {
     memset(&ev, 0, sizeof(ev)); ev.type = OUIL_EV_KILL_MILESTONE;
     check_card(&ev, &st, "RECON", "[F] TRACK EXIT",
                "@TrackTarget(\"exit\")");
+
+    st = ev_base_state();
+    st.flank_count = 1;
+    st.flank_dist_m = 8;
+    st.flank_bearing = -170;
+    memset(&ev, 0, sizeof(ev)); ev.type = OUIL_EV_FLANK;
+    snprintf(ev.name, sizeof(ev.name), "FLANK");
+    snprintf(ev.arg, sizeof(ev.arg), "enemy");
+    ev.value = 8;
+    ev.aux = -170;
+    check_card(&ev, &st, "FLANK", "[F] TRACK",
+               "@TrackTarget(\"enemy\")");
 }
 
 static void init_hud(void) {
@@ -1015,8 +1090,13 @@ static void test_hud_passthrough_and_hotkeys(void) {
     CHECK(hud_mode && ouil_hud_mode(O), "HUD mode is the default");
     CHECK(!OUIL_IsOpen(), "HUD card never opens the modal visor");
 
-    pump_n(1); /* detector LEVEL_START queues the brief */
-    CHECK(hud_visible && hud_pending_active, "LEVEL_START queued a card");
+    pump_n(3); /* LEVEL_START fires in the detector but stays silent */
+    CHECK(!hud_visible && !hud_pending_active,
+          "LEVEL_START is silent by default (no popup)");
+    /* backtick summons the brief card on demand */
+    CHECK(kd(GRAVE) == 1 && hud_visible && hud_pending_active,
+          "backtick summons the brief when hidden");
+    CHECK(ku(GRAVE) == 1, "grave release consumed");
     pump_until_card_done();
     CHECK(hud_visible && !hud_pending_active, "brief streamed in");
     CHECK(ouil_input_bytes(O) > 300, "card bytes fed at stream rate");
@@ -1076,8 +1156,9 @@ static void test_hud_passthrough_and_hotkeys(void) {
     OUIL_Render(vbuf, 320, 200, test_pal);
     CHECK(vbuf[(OUIL_HUD_Y + 30) * 320 + OUIL_HUD_X + 30] == 9,
           "dismissed card rect left for engine repaint (no black fill)");
-    CHECK(OUIL_HUD_X + OUIL_HUD_W <= 304,
-          "HUD rect ends inside the inner viewport (border at x=304)");
+    CHECK(OUIL_HUD_X == 190 && OUIL_HUD_Y == 14 &&
+          OUIL_HUD_W == 124 && OUIL_HUD_H == 38,
+          "mini-HUD rect is (190,14,124,38) max");
     memset(vbuf, 9, sizeof(vbuf));
     OUIL_Render(vbuf, 320, 200, test_pal);
     CHECK(vbuf[(OUIL_HUD_Y + 30) * 320 + OUIL_HUD_X + 30] == 9,
@@ -1119,15 +1200,21 @@ static void test_hud_auto_dismiss_and_events_out(void) {
     remove("/tmp/ouil_test_telemetry.json");
 
     stub_state = ev_base_state();
-    pump_n(1); /* LEVEL_START */
+    pump_n(1); /* LEVEL_START: logged, silent (no popup) */
+    CHECK(!hud_visible, "LEVEL_START does not pop up by default");
+    /* summoned cards still auto-dismiss after ~5s */
+    CHECK(kd(GRAVE) == 1 && hud_visible, "backtick summons a card");
+    CHECK(ku(GRAVE) == 1, "grave release consumed");
     pump_until_card_done();
     CHECK(hud_visible, "card visible before auto-dismiss");
     pump_n(OUIL_IRIS_DISMISS_TICS + 5);
     CHECK(!hud_visible, "card auto-dismisses after ~180 tics");
 
-    /* damage crossing below 40 emits NDJSON + refreshes telemetry */
+    /* damage crossing below 40 emits NDJSON + refreshes telemetry,
+     * still without popping up (silent by default) */
     stub_state.health = 39;
     pump_n(3);
+    CHECK(!hud_visible, "LOW_HEALTH does not pop up by default");
     f = fopen("/tmp/ouil_test_events.ndjson", "rb");
     CHECK(f != NULL, "events-out file written");
     if (f) {
@@ -1151,12 +1238,220 @@ static void test_hud_auto_dismiss_and_events_out(void) {
               "telemetry snapshot shows event-time health");
     }
 
+    /* FLANK pops up (spatial danger) and dismisses in ~3.5s */
+    stub_state = ev_base_state();
+    stub_state.flank_count = 1;
+    stub_state.flank_dist_m = 8;
+    stub_state.flank_bearing = -170;
+    stub_state.nearby_count = 1;
+    stub_state.nearby[0].kind = OUIL_BLIP_MONSTER;
+    stub_state.nearby[0].dist_m = 8;
+    stub_state.nearby[0].bearing = -170;
+    stub_state.nearby[0].alert = 1;
+    pump_n(2);
+    CHECK(hud_visible, "FLANK alert pops up unprompted");
+    pump_until_card_done();
+    CHECK(hud_visible, "FLANK card streamed in");
+    pump_n(OUIL_IRIS_FLANK_DISMISS_TICS + 5);
+    CHECK(!hud_visible, "FLANK auto-dismisses after ~3.5s");
+    f = fopen("/tmp/ouil_test_events.ndjson", "rb");
+    CHECK(f != NULL, "events-out still readable after FLANK");
+    if (f) {
+        n = fread(buf, 1, sizeof(buf) - 1, f);
+        buf[n] = 0;
+        fclose(f);
+        CHECK(strstr(buf, "\"event\":\"FLANK\"") != NULL,
+              "NDJSON has FLANK line");
+    }
+    f = fopen("/tmp/ouil_test_telemetry.json", "rb");
+    CHECK(f != NULL, "telemetry-out refreshed on FLANK");
+    if (f) {
+        n = fread(buf, 1, sizeof(buf) - 1, f);
+        buf[n] = 0;
+        fclose(f);
+        CHECK(strstr(buf, "\"flank_dist_m\":8") != NULL,
+              "telemetry carries flank_dist_m");
+        CHECK(strstr(buf, "\"flank_bearing\":-170") != NULL,
+              "telemetry carries flank_bearing");
+        CHECK(strstr(buf, "\"radar_on\":1") != NULL,
+              "telemetry carries radar_on");
+        CHECK(strstr(buf, "\"nearby\":[{\"kind\":\"monster\"") != NULL,
+              "telemetry carries nearby blips");
+        CHECK(strstr(buf, "\"nearest_enemy_m\":12") != NULL,
+              "telemetry carries nearest_enemy_m");
+    }
+
     /* modal flag still available for the tokyo demo */
     reset_adapter_state();
     stub_modal = 1; stub_live = 0; stub_replay = 0; stub_shot = 0;
     myargv[0] = (char *)"test_adapter";
     OUIL_Init();
     CHECK(!hud_mode && !ouil_hud_mode(O), "-openui-modal selects modal");
+}
+
+/* --- Milestone 4: radar paint, translucency compositing, R key,
+ * @ToggleRadar/@TrackTarget("enemy") dispatch, live action lines --- */
+
+static void test_radar_and_translucency(void) {
+    int i;
+    int cx = OUIL_RADAR_X + OUIL_RADAR_W / 2;
+    int cy = OUIL_RADAR_Y + OUIL_RADAR_H / 2;
+    init_hud();
+    stub_state = ev_base_state(); /* radar_on=1, 2 blips */
+    colormaps = NULL;
+
+    /* radar paints over a pattern buffer with dark_lut fallback */
+    memset(vbuf, 9, sizeof(vbuf));
+    OUIL_Render(vbuf, 320, 200, test_pal);
+    ensure_lut(test_pal);
+    CHECK(vbuf[OUIL_RADAR_Y * 320 + OUIL_RADAR_X] == render_lut[OUIL_P_BORDER],
+          "radar steel hairline border painted (top-left corner)");
+    CHECK(vbuf[(OUIL_RADAR_Y + 35) * 320 + (OUIL_RADAR_X + 5)] == dark_lut[9],
+          "radar interior is translucent glass (darkened scene, fallback)");
+    CHECK(vbuf[(cy - 3) * 320 + cx] == render_lut[OUIL_P_WHITE],
+          "radar centre chevron points UP");
+    /* monster blip: bearing 90 (right), 10m -> rr=7px right of centre */
+    CHECK(vbuf[cy * 320 + (cx + 7)] == render_lut[OUIL_P_BAR4],
+          "alerted monster blip crimson-bright at bearing-relative spot");
+    /* medkit blip: bearing 0 (ahead), 13m -> rr=9px above centre */
+    CHECK(vbuf[(cy - 9) * 320 + cx] == render_lut[OUIL_P_GREEN],
+          "medkit blip green ahead (up) of centre");
+    CHECK(vbuf[100 * 320 + 100] == 9, "radar leaves centre viewport untouched");
+
+    /* colormaps level-20 path: glass == colormaps[20*256+dst] */
+    for (i = 0; i < 32 * 256; i++) fake_colormaps[i] = (unsigned char)(255 - (i & 255));
+    colormaps = fake_colormaps;
+    memset(vbuf, 9, sizeof(vbuf));
+    OUIL_Render(vbuf, 320, 200, test_pal);
+    CHECK(vbuf[(OUIL_RADAR_Y + 35) * 320 + (OUIL_RADAR_X + 5)] ==
+          fake_colormaps[20 * 256 + 9],
+          "GLASS composites via colormaps[20*256+dst]");
+    /* summon a card: transparent pixels leave the scene untouched */
+    CHECK(kd(GRAVE) == 1 && hud_visible, "summon card for compositing checks");
+    CHECK(ku(GRAVE) == 1, "grave release consumed");
+    pump_until_card_done();
+    memset(vbuf, 9, sizeof(vbuf));
+    OUIL_Render(vbuf, 320, 200, test_pal);
+    CHECK(vbuf[(OUIL_HUD_Y + 10) * 320 + (OUIL_HUD_X + 110)] == 9,
+          "TRANSPARENT card pixels leave 3D scene untouched");
+    /* tag fill at rel (2,8): inside the tag border, left of its text */
+    CHECK(vbuf[(OUIL_HUD_Y + 8) * 320 + (OUIL_HUD_X + 2)] ==
+          fake_colormaps[20 * 256 + 9],
+          "card GLASS backing darkens scene via colormaps");
+    colormaps = NULL;
+    iris_dismiss();
+
+    /* R toggles the radar (first edge only), refresh on toggle */
+    stub_exec_calls = 0;
+    {
+        int refresh_before = stub_refresh_count;
+        CHECK(kd(SDL_SCANCODE_R) == 1, "R consumed in HUD mode");
+        CHECK(stub_exec_calls == 1 &&
+              strcmp(stub_exec_action, "ToggleRadar") == 0,
+              "R dispatches @ToggleRadar to the game bridge");
+        CHECK(stub_refresh_count > refresh_before,
+              "radar toggle refreshes HUD (clean clear)");
+        CHECK(kd(SDL_SCANCODE_R) == 1 && stub_exec_calls == 1,
+              "R repeat does not re-toggle");
+        CHECK(ku(SDL_SCANCODE_R) == 1, "R release consumed");
+    }
+    CHECK(stub_state.radar_on == 0, "radar now off in bridge state");
+    memset(vbuf, 9, sizeof(vbuf));
+    OUIL_Render(vbuf, 320, 200, test_pal);
+    CHECK(vbuf[(OUIL_RADAR_Y + 35) * 320 + (OUIL_RADAR_X + 5)] == 9 &&
+          vbuf[OUIL_RADAR_Y * 320 + OUIL_RADAR_X] == 9,
+          "radar-off leaves zero residue in its rect");
+    /* toggle back on */
+    CHECK(kd(SDL_SCANCODE_R) == 1 && stub_state.radar_on == 1,
+          "second R press turns radar back on");
+    CHECK(ku(SDL_SCANCODE_R) == 1, "R release consumed again");
+
+    /* @ToggleRadar card button + @TrackTarget("enemy") card button */
+    {
+        static const char *prog =
+            "root = Stack([b1, b2])\n"
+            "b1 = Button(\"RADAR\", @ToggleRadar(), \"primary\")\n"
+            "b2 = Button(\"ENEMY\", @TrackTarget(\"enemy\"), \"primary\")\n";
+        iris_queue_card(prog, strlen(prog));
+        pump_until_card_done();
+        OUIL_Render(vbuf, 320, 200, test_pal);
+        stub_exec_calls = 0;
+        CHECK(iris_primary_action() == 1, "F fires first card button");
+        log_new_events();
+        CHECK(stub_exec_calls >= 1 &&
+              strcmp(stub_exec_action, "ToggleRadar") == 0,
+              "@ToggleRadar button dispatches to bridge");
+    }
+    {
+        static const char *prog =
+            "root = Button(\"ENEMY\", @TrackTarget(\"enemy\"), \"primary\")\n";
+        iris_queue_card(prog, strlen(prog));
+        pump_until_card_done();
+        OUIL_Render(vbuf, 320, 200, test_pal);
+        stub_exec_calls = 0;
+        stub_exec_ret = 1;
+        CHECK(iris_primary_action() == 1, "F fires enemy track button");
+        log_new_events();
+        CHECK(stub_exec_calls == 1 &&
+              strcmp(stub_exec_action, "TrackTarget") == 0 &&
+              strcmp(stub_exec_arg, "enemy") == 0,
+              "@TrackTarget(\\\"enemy\\\") dispatches to bridge");
+    }
+}
+
+static void test_live_action_lines(void) {
+    static const char *prog_head =
+        "root = Stack([badge, txt, act])\n"
+        "badge = Tag(\"MEDKIT\", \"green\")\n"
+        "txt = TextContent(\"MEDKIT 13m\")\n"
+        "act = Button(\"[F] TRACK\", @TrackTarget(\"medkit\"), \"primary\")\n";
+    FILE *tmp;
+    reset_adapter_state();
+    stub_live = 1; stub_replay = 0; stub_shot = 0;
+    stub_modal = 0; /* HUD mode */
+    stub_state = ev_base_state();
+    myargv[0] = (char *)"test_adapter";
+    tmp = tmpfile();
+    CHECK(tmp != NULL, "live action tmpfile created");
+    if (!tmp) return;
+    fputs(prog_head, tmp);
+    fputs("\n@TrackTarget(\"medkit\")\n", tmp);
+    fflush(tmp);
+    lseek(fileno(tmp), 0, SEEK_SET);
+    dup2(fileno(tmp), STDIN_FILENO);
+    OUIL_Init();
+    CHECK(live_mode && hud_mode && !OUIL_IsOpen(), "live HUD mode for action lines");
+    stub_exec_calls = 0;
+    pump_n(3);
+    CHECK(stub_exec_calls == 1 &&
+          strcmp(stub_exec_action, "TrackTarget") == 0 &&
+          strcmp(stub_exec_arg, "medkit") == 0,
+          "bare @TrackTarget line executes immediately (voice protocol)");
+    CHECK(ouil_input_bytes(O) == strlen(prog_head) + 1,
+          "action line is not fed to the OpenUI parser");
+    CHECK(hud_visible, "voice card shows in the mini-HUD");
+    fclose(tmp);
+
+    /* no-arg action line: @ToggleRadar() */
+    reset_adapter_state();
+    stub_live = 1; stub_replay = 0; stub_shot = 0;
+    stub_modal = 0;
+    stub_state = ev_base_state();
+    myargv[0] = (char *)"test_adapter";
+    tmp = tmpfile();
+    if (!tmp) return;
+    fputs("@ToggleRadar()\n", tmp);
+    fflush(tmp);
+    lseek(fileno(tmp), 0, SEEK_SET);
+    dup2(fileno(tmp), STDIN_FILENO);
+    OUIL_Init();
+    stub_exec_calls = 0;
+    pump_n(2);
+    CHECK(stub_exec_calls == 1 &&
+          strcmp(stub_exec_action, "ToggleRadar") == 0 &&
+          stub_state.radar_on == 0,
+          "bare @ToggleRadar() line flips radar immediately");
+    fclose(tmp);
 }
 
 int main(void) {
@@ -1180,6 +1475,8 @@ int main(void) {
     test_card_builder();
     test_hud_passthrough_and_hotkeys();
     test_hud_auto_dismiss_and_events_out();
+    test_radar_and_translucency();
+    test_live_action_lines();
     printf("adapter checks=%d failures=%d\n", checks, failures);
     return failures > 200 ? 200 : failures;
 }

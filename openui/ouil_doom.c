@@ -24,8 +24,11 @@
  *   -openui-hud           IRIS non-blocking corner HUD (default)
  *   -openui-modal         blocking modal visor (tokyo demo)
  *   -openui-quit-after <s> quit after s seconds (auto runs / CI)
- * HUD hotkeys: F/F9 primary action, grave dismiss/summon. Modal
- * toggle key: grave (`~) or F9.
+ * HUD hotkeys: F/F9 primary action, R threat radar, grave
+ * dismiss/summon. Modal toggle key: grave (`~) or F9.
+ * Live stdin lines that are bare action calls (e.g.
+ * @TrackTarget("medkit")) execute immediately via OUIL_GameExec
+ * instead of being fed to the parser (voice-companion protocol).
  *
  * Milestone 2: the visor renders inset at (16,10,288,152) over the
  * live 3D view (the DOOM status bar stays fully visible), live
@@ -36,6 +39,7 @@
  */
 #include "ouil_doom.h"
 
+#include <math.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +51,18 @@
 #include "../m_argv.h"
 /* defined once in ouil_render.c (public-domain font8x8_basic.h) */
 extern char font8x8_basic[128][8];
+#include "font5x7_basic.h" /* static 5x7 mini-HUD font (compass text) */
+
+/* DOOM colormaps for true translucency (Milestone 4): OUIL_P_GLASS
+ * pixels darken the 3D scene via colormaps[20*256 + dst] instead of
+ * painting an opaque colour. Declared exactly as in r_state.h
+ * (extern lighttable_t *colormaps; lighttable_t is the engine's
+ * pixel_t, an unsigned char palette index) because r_state.h's
+ * include chain (doomtype.h) is not on this target's include path.
+ * In headless unit tests the stub keeps colormaps NULL and
+ * compositing falls back to the darkened-playpal LUT. */
+typedef unsigned char lighttable_t;
+extern lighttable_t *colormaps;
 #include "ouil.h"
 #include "ouil_game.h"
 
@@ -86,11 +102,14 @@ static int hud_deadline_tic = -1;
 static int hud_just_hidden;
 static int hud_f_held;
 static int hud_f_consumed;
+static int hud_r_held;
 static int last_live_tic = -1000000;
 static char events_path[512];
 static unsigned char hud_idx[OUIL_HUD_W * OUIL_HUD_H];
 #define OUIL_IRIS_STREAM_RATE 68 /* bytes/tic ~ 2400 B/s at 35 tics/s */
 #define OUIL_IRIS_DISMISS_TICS 180 /* ~5 s after the stream completes */
+#define OUIL_IRIS_FLANK_DISMISS_TICS 123 /* ~3.5 s for FLANK strips */
+static int hud_next_dismiss_tics = OUIL_IRIS_DISMISS_TICS;
 static char hud_pending[3072];
 static size_t hud_pending_len, hud_pending_pos;
 static int hud_pending_active;
@@ -148,9 +167,19 @@ static void set_open(int on);
  * (scripts/ask.sh reads this file). Written when the visor opens,
  * once at in-level startup, and on every IRIS gameplay event.
  * Labels are plain ASCII names. */
+static const char *blip_kind_name(int kind) {
+    switch (kind) {
+        case OUIL_BLIP_MEDKIT: return "medkit";
+        case OUIL_BLIP_KEY: return "key";
+        case OUIL_BLIP_AMMO: return "ammo";
+        case OUIL_BLIP_MONSTER:
+        default: return "monster";
+    }
+}
+
 static int format_telemetry(const ouil_game_state_t *st, char *buf,
                             size_t cap) {
-    return snprintf(buf, cap,
+    int n = snprintf(buf, cap,
         "{\"in_level\":%d,\"doom1\":%d,\"episode\":%d,\"map\":%d,"
         "\"health\":%d,\"armor\":%d,\"ready_weapon\":%d,"
         "\"weapons_owned\":%d,"
@@ -161,7 +190,10 @@ static int format_telemetry(const ouil_game_state_t *st, char *buf,
         "\"nearest_key\":{\"found\":%d,\"dist\":%d,\"bearing_deg\":%d,"
         "\"label\":\"%s\"},"
         "\"nearest_medkit\":{\"found\":%d,\"dist\":%d,\"bearing_deg\":%d},"
-        "\"nearest_enemy\":{\"found\":%d,\"dist\":%d,\"bearing_deg\":%d}}",
+        "\"nearest_enemy\":{\"found\":%d,\"dist\":%d,\"bearing_deg\":%d},"
+        "\"nearest_enemy_m\":%d,\"nearest_enemy_bearing\":%d,"
+        "\"flank_count\":%d,\"flank_dist_m\":%d,\"flank_bearing\":%d,"
+        "\"radar_on\":%d,\"nearby\":[",
         st->in_level, st->doom1, st->episode, st->map, st->health, st->armor,
         st->ready_weapon, st->weapons_owned,
         st->ammo[0], st->ammo[1], st->ammo[2], st->ammo[3],
@@ -176,12 +208,34 @@ static int format_telemetry(const ouil_game_state_t *st, char *buf,
         st->nearest_medkit.found, st->nearest_medkit.dist,
         st->nearest_medkit.bearing_deg,
         st->nearest_enemy.found, st->nearest_enemy.dist,
-        st->nearest_enemy.bearing_deg);
+        st->nearest_enemy.bearing_deg,
+        st->nearest_enemy_m, st->nearest_enemy_bearing,
+        st->flank_count, st->flank_dist_m, st->flank_bearing,
+        st->radar_on);
+    int i, count = st->nearby_count;
+    if (count < 0) count = 0;
+    if (count > OUIL_MAX_BLIPS) count = OUIL_MAX_BLIPS;
+    for (i = 0; i < count; i++) {
+        int m = snprintf(buf + (n < (int)cap ? n : (int)cap - 1),
+                         n < (int)cap ? cap - (size_t)n : 0,
+                         "%s{\"kind\":\"%s\",\"dist_m\":%d,"
+                         "\"bearing\":%d,\"alert\":%d}",
+                         i ? "," : "", blip_kind_name(st->nearby[i].kind),
+                         st->nearby[i].dist_m, st->nearby[i].bearing,
+                         st->nearby[i].alert);
+        if (m > 0) n += m;
+    }
+    {
+        int m = snprintf(buf + (n < (int)cap ? n : (int)cap - 1),
+                         n < (int)cap ? cap - (size_t)n : 0, "]}");
+        if (m > 0) n += m;
+    }
+    return n;
 }
 
 static void write_telemetry(void) {
     ouil_game_state_t st;
-    char buf[1536];
+    char buf[3072];
     FILE *f;
     if (!telemetry_path[0] || !O) return;
     memset(&st, 0, sizeof(st));
@@ -203,7 +257,7 @@ static void write_telemetry(void) {
  * embedded, so external LLM / voice listeners can react live. */
 static void emit_event_ndjson(const ouil_game_event_t *ev,
                               const ouil_game_state_t *st) {
-    char tele[1536];
+    char tele[3072];
     FILE *f;
     if (!events_path[0]) return;
     f = fopen(events_path, "a");
@@ -271,12 +325,20 @@ static void sync_game_state(void) {
         st.exit_target.found ? st.exit_target.dist : 0);
     ouil_state_set_number(O, "$game_enemy_dist",
         st.nearest_enemy.found ? st.nearest_enemy.dist : 0);
+    ouil_state_set_number(O, "$game_enemy_bearing",
+        st.nearest_enemy.found ? st.nearest_enemy.bearing_deg : 0);
+    ouil_state_set_number(O, "$game_flank_dist",
+        st.flank_count > 0 ? st.flank_dist_m : 0);
+    ouil_state_set_number(O, "$game_flank_bearing", st.flank_bearing);
+    ouil_state_set_bool(O, "$game_radar_on", st.radar_on);
     ouil_state_set_string(O, "$game_tracked", tracked);
     if (!telemetry_startup_done) {
         telemetry_startup_done = 1;
         write_telemetry();
     }
 }
+
+static void iris_dismiss(void); /* defined with the IRIS queue below */
 
 /* Drain host events: log them, dispatch custom game actions to
  * OUIL_GameExec, and close the visor cleanly when a weapon equip
@@ -317,6 +379,7 @@ static void log_new_events(void) {
     }
     if (last_event_seen > n) last_event_seen = n;
     draining_events = 0;
+    if (close_visor && hud_mode) iris_dismiss(); /* @CloseVisor in HUD */
     if (close_visor) set_open(0);
 }
 
@@ -357,6 +420,10 @@ static void iris_queue_event(const ouil_game_event_t *ev,
                              const ouil_game_state_t *st) {
     char buf[3072];
     int n = OUIL_GameBuildEventCard(ev, st, buf, sizeof(buf));
+    /* FLANK strips auto-dismiss in ~3.5s; summoned/voice cards in ~5s */
+    hud_next_dismiss_tics = (ev && ev->type == OUIL_EV_FLANK)
+                                ? OUIL_IRIS_FLANK_DISMISS_TICS
+                                : OUIL_IRIS_DISMISS_TICS;
     if (n > 0) iris_queue_card(buf, (size_t)n);
 }
 
@@ -373,7 +440,16 @@ static void iris_poll_events(void) {
     if (OUIL_GamePollEvent(&st, &ev) != OUIL_EV_NONE) {
         emit_event_ndjson(&ev, &st);
         write_telemetry();
-        if (!iris_live_overriding()) iris_queue_event(&ev, &st);
+        /* Milestone 4: IRIS is SILENT by default. LEVEL_START,
+         * LOW_HEALTH, LOW_AMMO, WEAPON_PICKUP and KILL_MILESTONE are
+         * logged (NDJSON + telemetry) but never pop up -- they only
+         * duplicate the DOOM status bar. FLANK (spatial danger) and
+         * KEY_PICKUP (exit direction) still surface unprompted;
+         * anything else appears only when summoned with ` or by
+         * voice (live stdin). */
+        if ((ev.type == OUIL_EV_FLANK || ev.type == OUIL_EV_KEY_PICKUP) &&
+            !iris_live_overriding())
+            iris_queue_event(&ev, &st);
     }
 }
 
@@ -388,7 +464,7 @@ static void iris_feed_pending(void) {
     if (hud_pending_pos >= hud_pending_len) {
         hud_pending_active = 0;
         ouil_end_stream(O);
-        hud_deadline_tic = tic_count + OUIL_IRIS_DISMISS_TICS;
+        hud_deadline_tic = tic_count + hud_next_dismiss_tics;
     }
 }
 
@@ -518,7 +594,7 @@ void OUIL_Init(void) {
         if (replay_mode) replay_rate = 12;
     }
     fprintf(stderr, "[openui] ready (%s)%s%s\n",
-            hud_mode ? "IRIS HUD: F/F9 action, ` dismiss/summon"
+            hud_mode ? "IRIS HUD: F/F9 action, R radar, ` dismiss/summon"
                      : "toggle `~` or F9",
             live_mode ? " live stdin" : "",
             replay_mode ? " replay" : "");
@@ -578,6 +654,24 @@ int OUIL_HandleKey(int scancode, int down, int typed_char) {
                     if (hud_visible) iris_primary_action();
                 }
             } else toggle_held[1] = 0;
+            return 1;
+        }
+        if (scancode == SDL_SCANCODE_R) {
+            /* threat radar toggle: non-blocking, first edge only */
+            if (down) {
+                if (!hud_r_held) {
+                    hud_r_held = 1;
+                    {
+                        int ret = OUIL_GameExec("ToggleRadar", "");
+                        fprintf(stderr, "[openui] game exec: ToggleRadar -> %d\n",
+                                ret);
+                    }
+                    /* toggling off must leave zero residue: refresh
+                     * the border/status now; the next viewport frame
+                     * repaints the radar rect cleanly */
+                    OUIL_GameRefreshHUD();
+                }
+            } else hud_r_held = 0;
             return 1;
         }
         if (scancode == SDL_SCANCODE_F) {
@@ -694,6 +788,79 @@ int OUIL_HandleWheel(int y) {
     return 1;
 }
 
+/* Live stdin is line-oriented (Milestone 4): ordinary lines are fed
+ * to the OpenUI parser verbatim; a line that is a bare action call
+ * such as @TrackTarget("medkit") or @ToggleRadar() is executed
+ * immediately through OUIL_GameExec instead of being fed. This is
+ * the hands-free voice protocol: scripts/iris_voice.py emits a
+ * compact card, a blank line, then the immediate action line, so
+ * "Iris, track medkit" shows the card AND starts tracking without
+ * pressing F. Partial lines buffer across reads; EOF flushes. */
+static char live_line[1024];
+static size_t live_line_len;
+
+static void live_dispatch_line(const char *line, size_t len) {
+    if (len > 0 && line[0] == '@') {
+        char name[48], arg[64];
+        const char *lp = memchr(line, '(', len);
+        size_t nl;
+        if (!lp) return; /* not an action line: drop */
+        nl = (size_t)(lp - (line + 1));
+        if (nl >= sizeof(name)) nl = sizeof(name) - 1;
+        memcpy(name, line + 1, nl);
+        name[nl] = 0;
+        arg[0] = 0;
+        {
+            const char *p = lp + 1;
+            const char *end = line + len;
+            while (p < end && (*p == ' ' || *p == '\t')) p++;
+            if (p < end && *p == '"') {
+                const char *q = memchr(p + 1, '"', (size_t)(end - (p + 1)));
+                size_t al = q ? (size_t)(q - (p + 1)) : 0;
+                if (al >= sizeof(arg)) al = sizeof(arg) - 1;
+                memcpy(arg, p + 1, al);
+                arg[al] = 0;
+            } else {
+                const char *q = memchr(p, ')', (size_t)(end - p));
+                size_t al = q ? (size_t)(q - p) : 0;
+                while (al > 0 && (p[al - 1] == ' ' || p[al - 1] == '\t')) al--;
+                if (al >= sizeof(arg)) al = sizeof(arg) - 1;
+                memcpy(arg, p, al);
+                arg[al] = 0;
+            }
+        }
+        {
+            int ret = OUIL_GameExec(name, arg);
+            fprintf(stderr, "[openui] live action: %s(%s) -> %d\n",
+                    name, arg, ret);
+            if (hud_mode && strcmp(name, "CloseVisor") == 0)
+                iris_dismiss();
+            if (hud_mode && strcmp(name, "ToggleRadar") == 0)
+                OUIL_GameRefreshHUD();
+        }
+        return;
+    }
+    ouil_feed(O, line, len);
+    ouil_feed(O, "\n", 1);
+    if (hud_mode) {
+        /* live program streams into the same corner HUD and
+         * pushes the auto-dismiss deadline out */
+        hud_visible = 1;
+        hud_just_hidden = 0;
+        hud_pending_active = 0;
+        last_live_tic = tic_count;
+        hud_deadline_tic = tic_count + OUIL_IRIS_DISMISS_TICS;
+        ouil_set_mode(O, "LIVE");
+    }
+}
+
+static void live_flush_partial(void) {
+    if (live_line_len > 0) {
+        live_dispatch_line(live_line, live_line_len);
+        live_line_len = 0;
+    }
+}
+
 static void pump_live(void) {
     struct pollfd pfd;
     char buf[8192];
@@ -704,18 +871,23 @@ static void pump_live(void) {
     if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
         ssize_t r = read(STDIN_FILENO, buf, sizeof(buf));
         if (r > 0) {
-            ouil_feed(O, buf, (size_t)r);
-            if (hud_mode) {
-                /* live program streams into the same corner HUD and
-                 * pushes the auto-dismiss deadline out */
-                hud_visible = 1;
-                hud_just_hidden = 0;
-                hud_pending_active = 0;
-                last_live_tic = tic_count;
-                hud_deadline_tic = tic_count + OUIL_IRIS_DISMISS_TICS;
-                ouil_set_mode(O, "LIVE");
+            ssize_t i;
+            for (i = 0; i < r; i++) {
+                char ch = buf[i];
+                if (ch == '\n') {
+                    live_dispatch_line(live_line, live_line_len);
+                    live_line_len = 0;
+                } else if (live_line_len < sizeof(live_line) - 1) {
+                    live_line[live_line_len++] = ch;
+                } else {
+                    /* over-long line: flush what we have, keep going */
+                    live_dispatch_line(live_line, live_line_len);
+                    live_line_len = 0;
+                    live_line[live_line_len++] = ch;
+                }
             }
         } else if (r == 0) {
+            live_flush_partial();
             stdin_eof = 1;
             ouil_end_stream(O);
             ouil_set_mode(O, "ENDED");
@@ -724,6 +896,7 @@ static void pump_live(void) {
             fprintf(stderr, "[openui] live stdin ended\n");
         }
     } else if (pfd.revents & (POLLHUP | POLLERR)) {
+        live_flush_partial();
         stdin_eof = 1;
         ouil_end_stream(O);
         ouil_set_mode(O, "ENDED");
@@ -842,119 +1015,126 @@ static int game_in_level(void) {
     return OUIL_GameSample(&st) && st.in_level;
 }
 
-/* IRIS HUD auto evidence script (Milestone 3): the LEVEL_START
- * brief fires from the real detector on entering E1M1; the triage
- * and weapon cards are synthetic event triggers queued through the
- * same builder/streamer (no engine state is faked). Captures:
- *   01-iris-streaming  brief mid-stream over live 3D + status bar
- *   02-iris-brief      complete SECTOR BRIEF card
- *   03-iris-triage     LOW_HEALTH crimson TRIAGE card (F-track medkit)
- *   04-iris-compass    after F: card gone, MEDKIT waypoint compass
- *   05-iris-weapon     WEAPON_PICKUP green WEAPON READY card          */
+/* IRIS HUD auto evidence script (Milestone 4): IRIS is silent on
+ * E1M1 entry (no LEVEL_START popup); the flank, voice-nav and
+ * voice-threat cards are synthetic triggers queued through the same
+ * builder/streamer and live-action path the voice companion uses
+ * (no engine state is faked beyond the flank fields). Captures:
+ *   01-clean-radar     gameplay + translucent 44x44 radar, no popup
+ *   02-flank-alert     compact crimson FLANK strip + radar
+ *   03-voice-nav       voice OpenUI Lang card + compass on target
+ *   04-voice-threat    voice threat/loadout card (Progress bar)
+ *   05-radar-off       clean gameplay: card dismissed, radar off   */
 static void auto_script_hud(void) {
     ouil_game_state_t st;
     ouil_game_event_t ev;
+    char card[1024];
     switch (auto_stage) {
-        case 0:
-            if (!game_in_level()) break;
-            if (hud_pending_active && hud_pending_pos >= 400 &&
-                hud_pending_pos < hud_pending_len) {
-                queue_capture("01-iris-streaming", 0);
+        case 0: /* clean gameplay: silent IRIS + radar ON by default */
+            if (tic_count >= 90 && game_in_level()) {
+                queue_capture("01-clean-radar", 2);
                 auto_stage = 1;
-            } else if (!hud_visible && !hud_pending_active &&
-                       tic_count >= 90) {
-                /* brief already came and went: re-queue it */
-                memset(&st, 0, sizeof(st));
-                OUIL_GameSample(&st);
-                memset(&ev, 0, sizeof(ev));
-                ev.type = OUIL_EV_LEVEL_START;
-                iris_queue_event(&ev, &st);
             }
             break;
         case 1:
-            if (capture_done("01-iris-streaming")) auto_stage = 2;
+            if (capture_done("01-clean-radar")) auto_stage = 2;
             break;
-        case 2:
-            if (!hud_pending_active && hud_visible &&
-                ouil_at_stream_end(O)) {
-                queue_capture("02-iris-brief", 1);
-                auto_stage = 3;
-            }
-            break;
-        case 3:
-            if (capture_done("02-iris-brief")) auto_stage = 4;
-            break;
-        case 4: /* synthetic LOW_HEALTH trigger (HP 28%) */
+        case 2: /* synthetic FLANK: alerted monster behind, 8m */
             memset(&st, 0, sizeof(st));
             OUIL_GameSample(&st);
-            st.health = 28;
-            if (!st.nearest_medkit.found) {
-                st.nearest_medkit.found = 1;
-                st.nearest_medkit.dist = 13;
-            }
+            st.flank_count = 1;
+            st.flank_dist_m = 8;
+            st.flank_bearing = -170;
             memset(&ev, 0, sizeof(ev));
-            ev.type = OUIL_EV_LOW_HEALTH;
-            snprintf(ev.name, sizeof(ev.name), "LOW HEALTH");
-            snprintf(ev.arg, sizeof(ev.arg), "medkit");
-            ev.value = 28;
+            ev.type = OUIL_EV_FLANK;
+            snprintf(ev.name, sizeof(ev.name), "FLANK");
+            snprintf(ev.arg, sizeof(ev.arg), "enemy");
+            ev.value = 8;
+            ev.aux = -170;
             emit_event_ndjson(&ev, &st);
             iris_queue_event(&ev, &st);
-            auto_stage = 5;
+            auto_stage = 3;
             break;
-        case 5:
+        case 3:
             if (!hud_pending_active && hud_visible &&
                 ouil_at_stream_end(O)) {
-                queue_capture("03-iris-triage", 1);
-                auto_stage = 6;
+                queue_capture("02-flank-alert", 1);
+                auto_stage = 4;
             }
             break;
+        case 4:
+            if (capture_done("02-flank-alert")) auto_stage = 5;
+            break;
+        case 5: /* voice nav: track medkit (compass locks), show card */
+            memset(&st, 0, sizeof(st));
+            OUIL_GameSample(&st);
+            OUIL_GameExec("TrackTarget", "medkit");
+            snprintf(card, sizeof(card),
+                     "root = Stack([badge, txt, act])\n"
+                     "badge = Tag(\"MEDKIT\", \"green\")\n"
+                     "txt = TextContent(\"MEDKIT %dm AHEAD\")\n"
+                     "act = Button(\"[F] TRACK\", @TrackTarget(\"medkit\"), \"primary\")\n",
+                     st.nearest_medkit.found ? st.nearest_medkit.dist : 13);
+            iris_dismiss();
+            iris_queue_card(card, strlen(card));
+            auto_stage = 6;
+            break;
         case 6:
-            if (capture_done("03-iris-triage")) {
-                auto_mark_tic = tic_count;
+            if (!hud_pending_active && hud_visible &&
+                ouil_at_stream_end(O)) {
+                queue_capture("03-voice-nav", 1);
+                auto_stage = 7;
+            } else if (capture_done("03-voice-nav")) {
                 auto_stage = 7;
             }
             break;
-        case 7: /* F quick-action: track medkit, dismiss card */
-            if (tic_count >= auto_mark_tic + 3) {
-                iris_primary_action();
-                auto_mark_tic = tic_count;
-                auto_stage = 8;
-            }
+        case 7:
+            if (capture_done("03-voice-nav")) auto_stage = 8;
             break;
-        case 8:
-            if (tic_count >= auto_mark_tic + 6) {
-                queue_capture("04-iris-compass", 4);
-                auto_stage = 9;
-            }
-            break;
-        case 9:
-            if (capture_done("04-iris-compass")) auto_stage = 10;
-            break;
-        case 10: /* synthetic WEAPON_PICKUP trigger */
+        case 8: /* voice threat: HP progress + equip, card streamed live */
             memset(&st, 0, sizeof(st));
             OUIL_GameSample(&st);
-            memset(&ev, 0, sizeof(ev));
-            ev.type = OUIL_EV_WEAPON_PICKUP;
-            snprintf(ev.name, sizeof(ev.name), "SHOTGUN");
-            snprintf(ev.arg, sizeof(ev.arg), "shotgun");
-            emit_event_ndjson(&ev, &st);
-            iris_queue_event(&ev, &st);
-            auto_stage = 11;
+            snprintf(card, sizeof(card),
+                     "root = Stack([badge, hp, act])\n"
+                     "badge = Tag(\"THREAT\", \"red\")\n"
+                     "hp = Progress(\"HP %d\", %d, 100)\n"
+                     "act = Button(\"[F] EQUIP SHOTGUN\", @EquipWeapon(\"shotgun\"), \"primary\")\n",
+                     st.health > 0 ? st.health : 28,
+                     st.health > 0 ? st.health : 28);
+            iris_dismiss();
+            iris_queue_card(card, strlen(card));
+            auto_stage = 9;
             break;
-        case 11:
+        case 9:
             if (!hud_pending_active && hud_visible &&
                 ouil_at_stream_end(O)) {
-                queue_capture("05-iris-weapon", 1);
-                auto_stage = 12;
+                queue_capture("04-voice-threat", 1);
+                auto_stage = 10;
             }
             break;
+        case 10:
+            if (capture_done("04-voice-threat")) auto_stage = 11;
+            break;
+        case 11: /* dismiss + untrack + radar off: zero residue */
+            iris_dismiss();
+            OUIL_GameExec("TrackTarget", "none");
+            OUIL_GameExec("ToggleRadar", "");
+            auto_mark_tic = tic_count;
+            auto_stage = 12;
+            break;
         case 12:
-            if (capture_done("05-iris-weapon")) {
-                auto_quit_tic = tic_count + 20;
+            if (tic_count >= auto_mark_tic + 6) {
+                queue_capture("05-radar-off", 2);
                 auto_stage = 13;
             }
             break;
         case 13:
+            if (capture_done("05-radar-off")) {
+                auto_quit_tic = tic_count + 20;
+                auto_stage = 14;
+            }
+            break;
+        case 14:
             if (tic_count >= auto_quit_tic) {
                 fprintf(stderr, "[openui] auto script done; quitting\n");
                 I_Quit();
@@ -1283,39 +1463,140 @@ void OUIL_CaptureQueued(unsigned char *vbuf, int w, int h,
     }
 }
 
-/* Paint the IRIS corner HUD card into its top-right rect
- * (152,16,150x74), ending at x=302 inside the inner viewport.
- * Only that rect is touched: the center viewport, the weapon and
- * the status bar (y=168..199) stay 100% intact, and nothing is
- * darkened outside the card. On dismissal the card is NOT erased
- * here: iris_dismiss already repainted the marble border via
- * OUIL_GameRefreshHUD (R_FillBackScreen) in the pump, and the next
- * D_Display repaints the whole viewport over the card's pixels --
- * zeroing the rect here would instead strand black pixels on the
- * static border whenever screenblocks shrinks the viewport. */
+/* Darken one 3D pixel behind a translucent OUIL_P_GLASS backing:
+ * DOOM's native colormaps at level 20 when available, else the
+ * darkened-playpal LUT (headless unit tests, colormaps == NULL). */
+static unsigned char glass_pixel(unsigned char dst) {
+    if (colormaps) return colormaps[20 * 256 + dst];
+    return dark_lut[dst];
+}
+
+/* Threat/motion radar (top-left 44x44): translucent backing, 1px
+ * steel hairline, centre up-chevron, and 2x2 colour-coded blips in
+ * player-heading-relative coordinates (ahead = up, right = right).
+ * Called every presented frame (via OUIL_PaintHudCorner) while the
+ * radar is on; toggling off leaves the rect to the next viewport
+ * repaint, so no residue survives. */
+void OUIL_PaintRadar(unsigned char *vbuf, int w, int h,
+                       const void *palette_rgba) {
+    ouil_game_state_t st;
+    int x, y, i, count;
+    int cx = OUIL_RADAR_X + OUIL_RADAR_W / 2;
+    int cy = OUIL_RADAR_Y + OUIL_RADAR_H / 2;
+    unsigned char steel;
+    if (!O || !hud_mode || !vbuf || !palette_rgba || w != 320 || h != 200)
+        return;
+    memset(&st, 0, sizeof(st));
+    if (!OUIL_GameSample(&st) || !st.in_level || !st.radar_on) return;
+    ensure_lut((const unsigned char *)palette_rgba);
+    steel = render_lut[OUIL_P_BORDER];
+    for (y = 0; y < OUIL_RADAR_H; y++)
+        for (x = 0; x < OUIL_RADAR_W; x++) {
+            int vx = OUIL_RADAR_X + x, vy = OUIL_RADAR_Y + y;
+            vbuf[vy * w + vx] = glass_pixel(vbuf[vy * w + vx]);
+        }
+    for (x = 0; x < OUIL_RADAR_W; x++) {
+        vbuf_px(vbuf, w, h, OUIL_RADAR_X + x, OUIL_RADAR_Y, steel);
+        vbuf_px(vbuf, w, h, OUIL_RADAR_X + x,
+                OUIL_RADAR_Y + OUIL_RADAR_H - 1, steel);
+    }
+    for (y = 0; y < OUIL_RADAR_H; y++) {
+        vbuf_px(vbuf, w, h, OUIL_RADAR_X, OUIL_RADAR_Y + y, steel);
+        vbuf_px(vbuf, w, h, OUIL_RADAR_X + OUIL_RADAR_W - 1,
+                OUIL_RADAR_Y + y, steel);
+    }
+    /* centre chevron pointing UP (player heading) */
+    {
+        unsigned char up = render_lut[OUIL_P_WHITE];
+        int dx;
+        vbuf_px(vbuf, w, h, cx, cy - 3, up);
+        for (dx = -1; dx <= 1; dx++) vbuf_px(vbuf, w, h, cx + dx, cy - 2, up);
+        for (dx = -2; dx <= 2; dx++) vbuf_px(vbuf, w, h, cx + dx, cy - 1, up);
+        vbuf_px(vbuf, w, h, cx, cy, up);
+    }
+    count = st.nearby_count;
+    if (count < 0) count = 0;
+    if (count > OUIL_MAX_BLIPS) count = OUIL_MAX_BLIPS;
+    for (i = 0; i < count; i++) {
+        const ouil_game_blip_t *b = &st.nearby[i];
+        double rad, rr;
+        int bx, by, col;
+        unsigned char pix;
+        switch (b->kind) {
+            case OUIL_BLIP_MEDKIT: col = OUIL_P_GREEN; break;
+            case OUIL_BLIP_KEY: col = OUIL_P_GOLD; break;
+            case OUIL_BLIP_AMMO: col = OUIL_P_BLUE; break;
+            case OUIL_BLIP_MONSTER:
+            default:
+                col = b->alert ? OUIL_P_BAR4 : OUIL_P_RED;
+                break;
+        }
+        pix = render_lut[col];
+        rad = (double)b->bearing * 3.14159265358979 / 180.0;
+        rr = (double)b->dist_m / (double)OUIL_RADAR_RANGE_M * 20.0;
+        if (rr > 20.0) rr = 20.0;
+        bx = cx + (int)(sin(rad) * rr + (sin(rad) >= 0 ? 0.5 : -0.5));
+        by = cy - (int)(cos(rad) * rr + (cos(rad) >= 0 ? 0.5 : -0.5));
+        if (bx < OUIL_RADAR_X + 1) bx = OUIL_RADAR_X + 1;
+        if (bx > OUIL_RADAR_X + OUIL_RADAR_W - 3) bx = OUIL_RADAR_X + OUIL_RADAR_W - 3;
+        if (by < OUIL_RADAR_Y + 1) by = OUIL_RADAR_Y + 1;
+        if (by > OUIL_RADAR_Y + OUIL_RADAR_H - 3) by = OUIL_RADAR_Y + OUIL_RADAR_H - 3;
+        vbuf_px(vbuf, w, h, bx, by, pix);
+        vbuf_px(vbuf, w, h, bx + 1, by, pix);
+        vbuf_px(vbuf, w, h, bx, by + 1, pix);
+        vbuf_px(vbuf, w, h, bx + 1, by + 1, pix);
+    }
+}
+
+/* Paint the IRIS mini-HUD card into its top-right rect
+ * (190,14,124x38 max) plus the threat radar. Compositing is truly
+ * translucent: OUIL_P_TRANSPARENT leaves the 3D pixel untouched,
+ * OUIL_P_GLASS darkens it through the engine colormaps, and every
+ * other index maps to PLAYPAL as before. The painted height
+ * auto-tightens to the last non-transparent row (typically
+ * 22-37px). On dismissal nothing is erased here: iris_dismiss
+ * already repainted the border via OUIL_GameRefreshHUD and the
+ * next D_Display repaints the viewport over the card pixels. */
 void OUIL_PaintHudCorner(unsigned char *vbuf, int w, int h,
                          const void *palette_rgba) {
     const unsigned char *pal = (const unsigned char *)palette_rgba;
-    int x, y, i;
+    int x, y, i, used_h = 0;
     if (!O || !vbuf || !pal || w != 320 || h != 200) return;
     if (!hud_mode) return;
+    ensure_lut(pal);
+    OUIL_PaintRadar(vbuf, w, h, palette_rgba);
     if (hud_just_hidden) {
         hud_just_hidden = 0; /* border refresh already done at dismiss */
         return;
     }
     if (!hud_visible) return;
-    ensure_lut(pal);
     ouil_render(O, hud_idx, OUIL_HUD_W, OUIL_HUD_H);
-    for (y = 0; y < OUIL_HUD_H; y++)
+    for (y = OUIL_HUD_H - 1; y >= 0; y--) {
+        int any = 0;
         for (x = 0; x < OUIL_HUD_W; x++)
-            vbuf[(OUIL_HUD_Y + y) * w + (OUIL_HUD_X + x)] =
-                render_lut[hud_idx[y * OUIL_HUD_W + x]];
-    /* gold corner ticks on the card frame */
+            if (hud_idx[y * OUIL_HUD_W + x] != OUIL_P_TRANSPARENT) { any = 1; break; }
+        if (any) { used_h = y + 1; break; }
+    }
+    if (used_h <= 0) return;
+    for (y = 0; y < used_h; y++)
+        for (x = 0; x < OUIL_HUD_W; x++) {
+            unsigned char idx = hud_idx[y * OUIL_HUD_W + x];
+            int vx = OUIL_HUD_X + x, vy = OUIL_HUD_Y + y;
+            if (idx == OUIL_P_TRANSPARENT) continue; /* see-through */
+            if (idx == OUIL_P_GLASS) {
+                vbuf[vy * w + vx] = glass_pixel(vbuf[vy * w + vx]);
+            } else {
+                vbuf[vy * w + vx] = render_lut[idx];
+            }
+        }
+    /* gold corner ticks on the (tightened) card frame */
     {
         unsigned char gold = render_lut[OUIL_P_GOLD];
         int x0 = OUIL_HUD_X, y0 = OUIL_HUD_Y;
-        int x1 = x0 + OUIL_HUD_W - 1, y1 = y0 + OUIL_HUD_H - 1;
-        for (i = 0; i < 10; i++) {
+        int x1 = x0 + OUIL_HUD_W - 1, y1 = y0 + used_h - 1;
+        int tick = 6;
+        if (tick > used_h) tick = used_h;
+        for (i = 0; i < tick; i++) {
             vbuf_px(vbuf, w, h, x0 + i, y0, gold);
             vbuf_px(vbuf, w, h, x1 - i, y0, gold);
             vbuf_px(vbuf, w, h, x0 + i, y1, gold);
@@ -1363,32 +1644,36 @@ void OUIL_PaintHint(unsigned char *vbuf, int w, int h,
     }
 }
 
+/* 5x7 text into the game frame (mini-HUD font, 6px advance). */
 static void compass_text(unsigned char *vbuf, int w, int h, int x, int y,
                          const char *s, unsigned char col) {
     int i, gx, gy;
     for (i = 0; s[i]; i++) {
         unsigned char ch = (unsigned char)s[i];
-        if (ch >= 128) ch = '?';
-        for (gy = 0; gy < 8; gy++) {
-            unsigned char bits = (unsigned char)font8x8_basic[ch][gy];
-            for (gx = 0; gx < 8; gx++) {
+        int idx = (int)ch - 32;
+        if (idx < 0 || idx > 94) idx = '?' - 32;
+        for (gy = 0; gy < 7; gy++) {
+            unsigned char bits = font5x7_basic[idx][gy];
+            for (gx = 0; gx < 5; gx++) {
                 if ((bits >> gx) & 1)
-                    vbuf_px(vbuf, w, h, x + i * 8 + gx, y + gy, col);
+                    vbuf_px(vbuf, w, h, x + i * 6 + gx, y + gy, col);
             }
         }
     }
 }
 
-/* Persistent waypoint compass (visor closed): compact diegetic
- * strip at top-center, e.g. [ WAYPOINT: EXIT  48m  >>> ], with
- * the arrow updating live from the tracked bearing. Called every
- * presented frame from I_FinishUpdate. */
+/* Persistent waypoint compass (visor closed): translucent diegetic
+ * strip at top-center (~10px tall, 5x7 font), e.g.
+ * [ WAYPOINT: EXIT  48m  >>> ], with the arrow updating live from
+ * the tracked bearing. The backing darkens the 3D scene through
+ * the colormaps (OUIL_P_GLASS treatment) instead of an opaque box.
+ * Called every presented frame from I_FinishUpdate. */
 void OUIL_PaintCompass(unsigned char *vbuf, int w, int h,
                        const void *palette_rgba) {
     char label[24], prefix[64], suffix[32];
     int dist = 0, bearing = 0, tw, x, xx, yy;
     const char *arrow;
-    unsigned char bg, gold, green;
+    unsigned char steel, gold, green;
     if (!O || open_flag || !vbuf || !palette_rgba || w != 320 || h != 200)
         return;
     if (!OUIL_GameGetTracked(label, sizeof(label), &dist, &bearing))
@@ -1397,16 +1682,23 @@ void OUIL_PaintCompass(unsigned char *vbuf, int w, int h,
     arrow = OUIL_GameCompassArrow(bearing);
     snprintf(prefix, sizeof(prefix), "[ WAYPOINT: %s  %dm  ", label, dist);
     snprintf(suffix, sizeof(suffix), "%s ]", arrow);
-    tw = (int)(strlen(prefix) + strlen(suffix)) * 8;
+    tw = (int)(strlen(prefix) + strlen(suffix)) * 6;
     x = (w - tw) / 2;
-    bg = render_lut[OUIL_P_BLACK];
+    steel = render_lut[OUIL_P_BORDER];
     gold = render_lut[OUIL_P_GOLD];
     green = render_lut[OUIL_P_GREEN];
-    for (yy = 2; yy < 14; yy++)
+    for (yy = 2; yy < 12; yy++)
         for (xx = x - 5; xx < x + tw + 5; xx++)
-            vbuf_px(vbuf, w, h, xx, yy, bg);
-    compass_text(vbuf, w, h, x, 4, prefix, gold);
-    compass_text(vbuf, w, h, x + (int)strlen(prefix) * 8, 4, arrow, green);
-    compass_text(vbuf, w, h, x + (int)(strlen(prefix) + strlen(arrow)) * 8,
-                 4, " ]", gold);
+            if (xx >= 0 && xx < w && yy >= 0 && yy < h) {
+                size_t off = (size_t)yy * (size_t)w + (size_t)xx;
+                vbuf[off] = glass_pixel(vbuf[off]);
+            }
+    for (xx = x - 5; xx < x + tw + 5; xx++) {
+        vbuf_px(vbuf, w, h, xx, 2, steel);
+        vbuf_px(vbuf, w, h, xx, 11, steel);
+    }
+    compass_text(vbuf, w, h, x, 3, prefix, gold);
+    compass_text(vbuf, w, h, x + (int)strlen(prefix) * 6, 3, arrow, green);
+    compass_text(vbuf, w, h, x + (int)(strlen(prefix) + strlen(arrow)) * 6,
+                 3, " ]", gold);
 }

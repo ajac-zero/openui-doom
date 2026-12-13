@@ -61,16 +61,28 @@ void OUIL_PaintCompass(unsigned char *vbuf, int w, int h,
 #define OUIL_INSET_W 288
 #define OUIL_INSET_H 152
 
-/* IRIS corner HUD rect (top-right): 150x74 at (152,16), ending at
- * x=302 -- inside the inner 3D viewport (the static marble border
- * starts at x=304), so dismissing a card can never strand black
- * pixels on the border. Leaves the weapon and the status bar
- * (y=168..199) fully unobstructed; the waypoint compass strip
- * stays at y=2..13. */
-#define OUIL_HUD_X 152
-#define OUIL_HUD_Y 16
-#define OUIL_HUD_W 150
-#define OUIL_HUD_H 74
+/* IRIS mini-HUD rect (top-right, Milestone 4): 124x38 max at
+ * (190,14). The painted height auto-tightens to the actual card
+ * content (typically 22-37px), so there is zero wasted box space
+ * and no overlap with the center crosshair or the DOOM status bar
+ * (y=168..199). */
+#define OUIL_HUD_X 190
+#define OUIL_HUD_Y 14
+#define OUIL_HUD_W 124
+#define OUIL_HUD_H 38
+
+/* Threat/motion radar rect (top-left, Milestone 4): translucent
+ * 44x44 at (6,14), player-heading-relative, ON by default and
+ * toggleable with 'R' or @ToggleRadar. */
+#define OUIL_RADAR_X 6
+#define OUIL_RADAR_Y 14
+#define OUIL_RADAR_W 44
+#define OUIL_RADAR_H 44
+
+/* Paint the threat radar (HUD mode, when radar_on). Translucent
+ * colormaps backing, steel hairline, up chevron, 2x2 blips. */
+void OUIL_PaintRadar(unsigned char *vbuf, int w, int h,
+                     const void *palette_rgba);
 
 /* Paint the IRIS corner HUD card (HUD mode, when a card is visible)
  * into the top-right rect. Called every frame while closed. */

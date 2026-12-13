@@ -10,7 +10,7 @@ index aa9d0a4..41a5582 100644
 +    openui/ouil_render.c
 +    openui/ouil_doom.c  openui/ouil_doom.h
 +                        openui/ouil_internal.h
-+                        openui/font8x8_basic.h
++                        openui/font8x8_basic.h openui/font5x7_basic.h
      i_winmusic.c
      midifallback.c      midifallback.h
      midifile.c          midifile.h

@@ -1449,6 +1449,11 @@ static const comp_spec_t COMPS[] = {
     {"Input",       {"name", "placeholder", "value", "rules"}, (1<<0), 4},
     {"Select",      {"name", "items", "value"}, (1<<0)|(1<<1), 3},
     {"SelectItem",  {"value", "label"}, (1<<0)|(1<<1), 2},
+    /* Milestone 4 extensions: Row is a horizontal Stack, Progress is
+     * a labelled value/max bar (used by voice threat/status cards).
+     * Both are inventions of this client, like Header/TextContent. */
+    {"Row",         {"children"}, (1<<0), 1},
+    {"Progress",    {"label", "value", "max"}, (1<<0)|(1<<1), 3},
     {NULL, {0}, 0, 0}
 };
 
@@ -1467,6 +1472,9 @@ static int prop_type(const char *comp, const char *prop) {
         strcmp(prop, "data") == 0) return PT_ARR;
     if (strcmp(prop, "value") == 0 && strcmp(comp, "Metric") == 0)
         return PT_NUMSTR;
+    if (strcmp(comp, "Progress") == 0 &&
+        (strcmp(prop, "value") == 0 || strcmp(prop, "max") == 0))
+        return PT_NUM;
     if (strcmp(prop, "height") == 0) return PT_NUM;
     if (strcmp(prop, "rules") == 0) return PT_OBJ;
     if (strcmp(prop, "control") == 0) return PT_COMP;
@@ -2074,7 +2082,8 @@ static value_t eval_call(eval_ctx_t *ctx, expr_t *e, int value_pos) {
         if (is_builtin_fn(n)) return eval_builtin(ctx, e);
         if (strcmp(n, "CopyToClipboard") == 0 ||
             strcmp(n, "EquipWeapon") == 0 || strcmp(n, "TrackTarget") == 0 ||
-            strcmp(n, "ToggleAutomap") == 0 || strcmp(n, "CloseVisor") == 0) {
+            strcmp(n, "ToggleAutomap") == 0 || strcmp(n, "ToggleRadar") == 0 ||
+            strcmp(n, "CloseVisor") == 0) {
             /* custom actions declared by this library: the host
              * receives them as custom events (spec sections 2.5,
              * 6.3); the DOOM adapter dispatches the game actions

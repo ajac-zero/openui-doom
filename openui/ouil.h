@@ -68,6 +68,17 @@ void ouil_palette_rgb(int index, unsigned char *r, unsigned char *g,
 /* Number of theme colours above (rest of 0..255 is a ramp). */
 int ouil_palette_theme_count(void);
 
+/* Translucency sentinels (Milestone 4). In HUD mode the renderer
+ * paints card/panel backs with OUIL_P_GLASS and leaves every pixel
+ * outside a card OUIL_P_TRANSPARENT. These two values are NOT theme
+ * colours and are never mapped through the palette LUT: the DOOM
+ * host composites OUIL_P_TRANSPARENT by leaving the 3D pixel
+ * untouched and OUIL_P_GLASS by darkening it through the engine
+ * colormaps, so the scene stays visible behind the mini-HUD. Modal
+ * mode never emits them. */
+#define OUIL_P_GLASS 254        /* translucent HUD backing */
+#define OUIL_P_TRANSPARENT 255  /* fully see-through pixel */
+
 typedef struct ouil ouil_t;
 
 /* Keys understood by ouil_key(). Character input uses OUIL_KEY_CHAR
@@ -121,14 +132,16 @@ size_t ouil_input_bytes(const ouil_t *o);
  * silently presented as live input. */
 void ouil_set_mode(ouil_t *o, const char *mode); /* copied, <=31 chars */
 
-/* Compact corner-HUD mode (IRIS, Milestone 3): render into a tight
- * 150x74 rect with a compact "IRIS" header, no modal bottom help
- * footer, and tighter component spacing so compact event cards fit
- * with no wrapping or clipping. The host paints this rect into a
- * top-right corner of the game frame; the renderer itself only
- * knows the 150x74 buffer size (OUIL_HUD_W x OUIL_HUD_H). */
-#define OUIL_HUD_W 150
-#define OUIL_HUD_H 74
+/* Compact corner-HUD mode (IRIS): render into a tight 124x38 rect
+ * (Milestone 4 mini-HUD) with a compact "IRIS" header, no modal
+ * bottom help footer, the 5x7 font at a 6x8 cell, and translucent
+ * OUIL_P_GLASS card backs over an OUIL_P_TRANSPARENT buffer. The
+ * host composites this buffer into the top-right corner of the
+ * 320x200 game frame at (190,14), auto-tightening the painted
+ * height to the actual content (typically 22-37px). Modal mode
+ * keeps the 8x8 font and opaque panels. */
+#define OUIL_HUD_W 124
+#define OUIL_HUD_H 38
 void ouil_set_hud_mode(ouil_t *o, int hud);
 int ouil_hud_mode(const ouil_t *o);
 
