@@ -9,6 +9,433 @@
  */
 #include "ouil_game.h"
 
+/* ------------------------------------------------------------------ */
+/* IRIS event detector + card builder (pure C99, no engine headers,   */
+/* no heap allocation -- compiled standalone for the adapter tests    */
+/* with -DOUIL_GAME_DETECTOR_ONLY; the engine bridge below is         */
+/* excluded in that configuration).                                   */
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+static const char *const ev_weapon_display[9] = {
+    "FIST", "PISTOL", "SHOTGUN", "CHAINGUN", "ROCKET",
+    "PLASMA", "BFG", "CHAINSAW", "SSG"
+};
+static const char *const ev_weapon_equip[9] = {
+    "fist", "pistol", "shotgun", "chaingun", "rocket",
+    "plasma", "bfg", "chainsaw", "ssg"
+};
+/* ammo index into state.ammo[4] per weapon (-1 = no ammo pool) and
+ * the low-ammo threshold for that pool. */
+static const int ev_weapon_ammo_idx[9] = {-1, 0, 1, 0, 3, 2, 2, -1, 1};
+static const int ev_weapon_low_thr[9] = {0, 5, 2, 5, 1, 10, 10, 0, 2};
+static const char *const ev_key_names[6] = {
+    "BLUE KEY", "YELLOW KEY", "RED KEY",
+    "BLUE SKULL", "YELLOW SKULL", "RED SKULL"
+};
+
+static void ev_copy(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    snprintf(dst, cap, "%s", src ? src : "");
+}
+
+static int ev_weapon_index_by_display(const char *name) {
+    int i;
+    if (!name) return -1;
+    for (i = 0; i < 9; i++)
+        if (strcmp(name, ev_weapon_display[i]) == 0) return i;
+    return -1;
+}
+
+const char *OUIL_GameEventName(ouil_game_event_type_t type) {
+    switch (type) {
+        case OUIL_EV_LEVEL_START: return "LEVEL_START";
+        case OUIL_EV_LOW_HEALTH: return "LOW_HEALTH";
+        case OUIL_EV_LOW_AMMO: return "LOW_AMMO";
+        case OUIL_EV_WEAPON_PICKUP: return "WEAPON_PICKUP";
+        case OUIL_EV_KEY_PICKUP: return "KEY_PICKUP";
+        case OUIL_EV_KILL_MILESTONE: return "KILL_MILESTONE";
+        default: return "NONE";
+    }
+}
+
+int OUIL_GameBestBackup(const ouil_game_state_t *st,
+                        char *display_buf, size_t display_cap,
+                        char *equip_buf, size_t equip_cap) {
+    static const int pref[7] = {2, 3, 5, 4, 6, 8, 1};
+    int i;
+    if (display_buf && display_cap) display_buf[0] = 0;
+    if (equip_buf && equip_cap) equip_buf[0] = 0;
+    if (!st || !st->in_level) return 0;
+    for (i = 0; i < 7; i++) {
+        int w = pref[i];
+        int ai = ev_weapon_ammo_idx[w];
+        if (w == st->ready_weapon) continue;
+        if (!(st->weapons_owned & (1 << w))) continue;
+        if (ai < 0) continue;
+        if (st->ammo[ai] <= ev_weapon_low_thr[w]) continue;
+        ev_copy(display_buf, display_cap, ev_weapon_display[w]);
+        ev_copy(equip_buf, equip_cap, ev_weapon_equip[w]);
+        return 1;
+    }
+    return 0;
+}
+
+/* --- detector state -------------------------------------------------- */
+
+static ouil_game_state_t ev_prev;
+static int ev_started;
+static int ev_prev_in_level;
+static int ev_cd_hp;
+static int ev_cd_ammo;
+static int ev_ms50_done;
+static int ev_ms100_done;
+static ouil_game_event_t ev_queue[8];
+static int ev_queue_len;
+
+void OUIL_GameResetEvents(void) {
+    memset(&ev_prev, 0, sizeof(ev_prev));
+    memset(ev_queue, 0, sizeof(ev_queue));
+    ev_started = 0;
+    ev_prev_in_level = 0;
+    ev_cd_hp = 0;
+    ev_cd_ammo = 0;
+    ev_ms50_done = 0;
+    ev_ms100_done = 0;
+    ev_queue_len = 0;
+}
+
+static void ev_push(ouil_game_event_type_t type, const char *name,
+                    const char *arg, int value, int aux) {
+    ouil_game_event_t *e;
+    if (ev_queue_len >= 8) return;
+    e = &ev_queue[ev_queue_len++];
+    memset(e, 0, sizeof(*e));
+    e->type = type;
+    ev_copy(e->name, sizeof(e->name), name);
+    ev_copy(e->arg, sizeof(e->arg), arg);
+    e->value = value;
+    e->aux = aux;
+}
+
+static int ev_pop(ouil_game_event_t *ev_out) {
+    if (ev_queue_len <= 0) {
+        ev_out->type = OUIL_EV_NONE;
+        return OUIL_EV_NONE;
+    }
+    *ev_out = ev_queue[0];
+    memmove(ev_queue, ev_queue + 1,
+            (size_t)(ev_queue_len - 1) * sizeof(ev_queue[0]));
+    ev_queue_len--;
+    return (int)ev_out->type;
+}
+
+static void ev_map_name(const ouil_game_state_t *st, char *buf, size_t cap) {
+    if (st->doom1) snprintf(buf, cap, "E%dM%d", st->episode, st->map);
+    else snprintf(buf, cap, "MAP%02d", st->map);
+}
+
+int OUIL_GamePollEvent(const ouil_game_state_t *cur,
+                       ouil_game_event_t *ev_out) {
+    int level_changed, suppress;
+    if (!ev_out) return OUIL_EV_NONE;
+    memset(ev_out, 0, sizeof(*ev_out));
+    ev_out->type = OUIL_EV_NONE;
+    if (!cur) return OUIL_EV_NONE;
+    if (ev_cd_hp > 0) ev_cd_hp--;
+    if (ev_cd_ammo > 0) ev_cd_ammo--;
+
+    if (!cur->in_level) {
+        ev_prev = *cur;
+        ev_prev_in_level = 0;
+        ev_started = 1;
+        return ev_pop(ev_out);
+    }
+
+    level_changed = !ev_started || !ev_prev_in_level ||
+                    cur->episode != ev_prev.episode ||
+                    cur->map != ev_prev.map;
+    /* On a level-change poll only LEVEL_START fires: the poll also
+     * re-baselines weapons/cards/kills so carried-over inventory and
+     * spawn stats never read as pickups or milestones. */
+    suppress = level_changed;
+
+    if (level_changed) {
+        char mapname[16];
+        ev_map_name(cur, mapname, sizeof(mapname));
+        ev_push(OUIL_EV_LEVEL_START, mapname, "", cur->total_kills,
+                cur->total_kills);
+        ev_ms50_done = 0;
+        ev_ms100_done = 0;
+    }
+
+    if (!suppress) {
+        int i;
+        int new_weapons = cur->weapons_owned & ~ev_prev.weapons_owned;
+        for (i = 0; i < 9; i++) {
+            if (new_weapons & (1 << i))
+                ev_push(OUIL_EV_WEAPON_PICKUP, ev_weapon_display[i],
+                        ev_weapon_equip[i], i, i);
+        }
+        for (i = 0; i < 6; i++) {
+            if (cur->cards[i] && !ev_prev.cards[i])
+                ev_push(OUIL_EV_KEY_PICKUP, ev_key_names[i], "exit",
+                        i, cur->exit_target.found ? cur->exit_target.dist : 0);
+        }
+        /* damage taken and now below 40 (cooldown-gated) */
+        if (cur->health < 40 && cur->health < ev_prev.health &&
+            ev_cd_hp == 0) {
+            ev_push(OUIL_EV_LOW_HEALTH, "LOW HEALTH", "medkit",
+                    cur->health, cur->health);
+            ev_cd_hp = OUIL_EV_COOLDOWN_TICS;
+        }
+        /* ready weapon's ammo dropped to/below its low threshold
+         * while a backup weapon with ammo is owned (cooldown-gated) */
+        {
+            int rw = cur->ready_weapon;
+            if (rw >= 0 && rw < 9 && rw == ev_prev.ready_weapon) {
+                int ai = ev_weapon_ammo_idx[rw];
+                if (ai >= 0 && ev_cd_ammo == 0 &&
+                    ev_prev.ammo[ai] > cur->ammo[ai] &&
+                    cur->ammo[ai] <= ev_weapon_low_thr[rw]) {
+                    char disp[24], equip[24];
+                    if (OUIL_GameBestBackup(cur, disp, sizeof(disp),
+                                            equip, sizeof(equip))) {
+                        ev_push(OUIL_EV_LOW_AMMO, disp, equip,
+                                cur->ammo[ai], rw);
+                        ev_cd_ammo = OUIL_EV_COOLDOWN_TICS;
+                    }
+                }
+            }
+        }
+        /* kill milestones: crossing 50% then 100% of total_kills */
+        if (cur->total_kills > 0) {
+            if (!ev_ms100_done && cur->kills >= cur->total_kills &&
+                ev_prev.kills < cur->total_kills) {
+                ev_push(OUIL_EV_KILL_MILESTONE, "RECON", "exit",
+                        cur->kills, cur->total_kills);
+                ev_ms100_done = 1;
+                ev_ms50_done = 1;
+            } else if (!ev_ms50_done &&
+                       ev_prev.kills * 2 < cur->total_kills &&
+                       cur->kills * 2 >= cur->total_kills) {
+                ev_push(OUIL_EV_KILL_MILESTONE, "RECON", "exit",
+                        cur->kills, cur->total_kills);
+                ev_ms50_done = 1;
+            }
+        }
+    }
+
+    ev_prev = *cur;
+    ev_prev_in_level = 1;
+    ev_started = 1;
+    return ev_pop(ev_out);
+}
+
+/* --- IRIS card builder ----------------------------------------------- */
+
+static void card_put(char *buf, size_t cap, size_t *len,
+                     const char *fmt, ...) {
+    va_list ap;
+    int n;
+    if (*len >= cap) return;
+    va_start(ap, fmt);
+    n = vsnprintf(buf + *len, cap - *len, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if ((size_t)n >= cap - *len) *len = cap - 1;
+    else *len += (size_t)n;
+}
+
+static void card_equip_label(char *buf, size_t cap, const char *display) {
+    snprintf(buf, cap, "[F] EQUIP %s", display);
+    if ((int)strlen(buf) > 17) /* 18-char budget incl. tight offset */
+        snprintf(buf, cap, "[F] USE %s", display);
+}
+
+int OUIL_GameBuildEventCard(const ouil_game_event_t *ev,
+                            const ouil_game_state_t *st_in,
+                            char *buf, size_t cap) {
+    ouil_game_state_t local_st;
+    const ouil_game_state_t *st = st_in;
+    ouil_game_event_t local_ev;
+    char badge[24], color[12], l1[40], l2[40], btn[32], actline[96];
+    char mapname[16];
+    int has_l2 = 0;
+    size_t len = 0;
+    if (!buf || cap < 2) return 0;
+    buf[0] = 0;
+    if (!st) { memset(&local_st, 0, sizeof(local_st)); st = &local_st; }
+    if (!ev) {
+        memset(&local_ev, 0, sizeof(local_ev));
+        local_ev.type = OUIL_EV_KILL_MILESTONE;
+        ev = &local_ev;
+    }
+    ev_map_name(st, mapname, sizeof(mapname));
+    badge[0] = color[0] = l1[0] = l2[0] = btn[0] = actline[0] = 0;
+
+    switch (ev->type) {
+        case OUIL_EV_LEVEL_START:
+            ev_copy(badge, sizeof(badge), "SECTOR BRIEF");
+            ev_copy(color, sizeof(color), "gold");
+            snprintf(l1, sizeof(l1), "%s - %d FOES", mapname,
+                     st->total_kills);
+            if (st->exit_target.found)
+                snprintf(l2, sizeof(l2), "EXIT %dm", st->exit_target.dist);
+            else
+                ev_copy(l2, sizeof(l2), "EXIT ?m");
+            has_l2 = 1;
+            ev_copy(btn, sizeof(btn), "[F] TRACK EXIT");
+            snprintf(actline, sizeof(actline),
+                     "@TrackTarget(\"exit\")");
+            break;
+        case OUIL_EV_LOW_HEALTH:
+            ev_copy(badge, sizeof(badge), "TRIAGE");
+            ev_copy(color, sizeof(color), "red");
+            if (st->nearest_medkit.found) {
+                char tmp[40];
+                snprintf(tmp, sizeof(tmp), "HP %d%% - MEDKIT %dm",
+                         st->health, st->nearest_medkit.dist);
+                if ((int)strlen(tmp) <= 18) {
+                    ev_copy(l1, sizeof(l1), tmp);
+                } else {
+                    snprintf(l1, sizeof(l1), "HP %d%%", st->health);
+                    snprintf(l2, sizeof(l2), "MEDKIT %dm",
+                             st->nearest_medkit.dist);
+                    has_l2 = 1;
+                }
+            } else {
+                snprintf(l1, sizeof(l1), "HP %d%% - NO MEDKIT",
+                         st->health);
+            }
+            ev_copy(btn, sizeof(btn), "[F] TRACK MEDKIT");
+            snprintf(actline, sizeof(actline),
+                     "@TrackTarget(\"medkit\")");
+            break;
+        case OUIL_EV_LOW_AMMO: {
+            char disp[24], equip[24];
+            const char *d = ev->name;
+            const char *eq = ev->arg;
+            ev_copy(badge, sizeof(badge), "LOW AMMO");
+            ev_copy(color, sizeof(color), "gold");
+            if (!d || !d[0]) {
+                if (OUIL_GameBestBackup(st, disp, sizeof(disp), equip,
+                                        sizeof(equip))) {
+                    d = disp; eq = equip;
+                } else { d = "PISTOL"; eq = "pistol"; }
+            }
+            if (!eq || !eq[0]) {
+                int wi = ev_weapon_index_by_display(d);
+                eq = wi >= 0 ? ev_weapon_equip[wi] : "pistol";
+            }
+            {
+                int rw = st->ready_weapon;
+                const char *rd = (rw >= 0 && rw < 9)
+                                     ? ev_weapon_display[rw] : "PISTOL";
+                snprintf(l1, sizeof(l1), "%s LOW", rd);
+            }
+            snprintf(l2, sizeof(l2), "BACKUP %s", d);
+            has_l2 = 1;
+            card_equip_label(btn, sizeof(btn), d);
+            snprintf(actline, sizeof(actline),
+                     "@EquipWeapon(\"%s\")", eq);
+            break;
+        }
+        case OUIL_EV_WEAPON_PICKUP: {
+            const char *d = ev->name[0] ? ev->name : "WEAPON";
+            const char *eq = ev->arg;
+            int wi;
+            ev_copy(badge, sizeof(badge), "WEAPON READY");
+            ev_copy(color, sizeof(color), "green");
+            snprintf(l1, sizeof(l1), "%s ACQUIRED", d);
+            if (!eq || !eq[0]) {
+                wi = ev_weapon_index_by_display(d);
+                eq = wi >= 0 ? ev_weapon_equip[wi] : "pistol";
+            }
+            card_equip_label(btn, sizeof(btn), d);
+            snprintf(actline, sizeof(actline),
+                     "@EquipWeapon(\"%s\")", eq);
+            break;
+        }
+        case OUIL_EV_KEY_PICKUP: {
+            const char *d = ev->name[0] ? ev->name : "KEY";
+            char tmp[48];
+            ev_copy(badge, sizeof(badge), "KEY ACQUIRED");
+            ev_copy(color, sizeof(color), "gold");
+            if (st->exit_target.found)
+                snprintf(tmp, sizeof(tmp), "%s - EXIT %dm", d,
+                         st->exit_target.dist);
+            else
+                snprintf(tmp, sizeof(tmp), "%s - EXIT ?m", d);
+            if ((int)strlen(tmp) <= 18) {
+                ev_copy(l1, sizeof(l1), tmp);
+            } else {
+                ev_copy(l1, sizeof(l1), d);
+                if (st->exit_target.found)
+                    snprintf(l2, sizeof(l2), "EXIT %dm",
+                             st->exit_target.dist);
+                else
+                    ev_copy(l2, sizeof(l2), "EXIT ?m");
+                has_l2 = 1;
+            }
+            ev_copy(btn, sizeof(btn), "[F] TRACK EXIT");
+            snprintf(actline, sizeof(actline),
+                     "@TrackTarget(\"exit\")");
+            break;
+        }
+        case OUIL_EV_KILL_MILESTONE:
+        default:
+            ev_copy(badge, sizeof(badge), "RECON");
+            ev_copy(color, sizeof(color), "green");
+            snprintf(l1, sizeof(l1), "KILLS %d/%d", st->kills,
+                     st->total_kills);
+            {
+                int left = st->total_kills - st->kills;
+                if (left < 0) left = 0;
+                snprintf(l2, sizeof(l2), "%d LEFT", left);
+            }
+            has_l2 = 1;
+            ev_copy(btn, sizeof(btn), "[F] TRACK EXIT");
+            snprintf(actline, sizeof(actline),
+                     "@TrackTarget(\"exit\")");
+            break;
+    }
+
+    card_put(buf, cap, &len,
+             "// IRIS tactical HUD card. Press F for the primary action.\n"
+             "// Backtick dismisses; the card auto-dismisses shortly.\n");
+    card_put(buf, cap, &len, "$game_hp = %d\n", st->health);
+    card_put(buf, cap, &len, "$game_armor = %d\n", st->armor);
+    card_put(buf, cap, &len, "$game_map = \"%s\"\n", mapname);
+    card_put(buf, cap, &len, "$game_weapon = \"%s\"\n",
+             (st->ready_weapon >= 0 && st->ready_weapon < 9)
+                 ? ev_weapon_display[st->ready_weapon] : "PISTOL");
+    card_put(buf, cap, &len, "$game_kills = %d\n", st->kills);
+    card_put(buf, cap, &len, "$game_total_kills = %d\n",
+             st->total_kills);
+    card_put(buf, cap, &len, "$game_enemies = %d\n", st->enemies_alive);
+    card_put(buf, cap, &len, "$game_exit_dist = %d\n",
+             st->exit_target.found ? st->exit_target.dist : 0);
+    card_put(buf, cap, &len, "$game_medkit_dist = %d\n",
+             st->nearest_medkit.found ? st->nearest_medkit.dist : 0);
+    if (has_l2) {
+        card_put(buf, cap, &len,
+                 "root = Stack([badge, line1, line2, act])\n");
+        card_put(buf, cap, &len, "line2 = Text(\"%s\")\n", l2);
+    } else {
+        card_put(buf, cap, &len, "root = Stack([badge, line1, act])\n");
+    }
+    card_put(buf, cap, &len, "badge = Tag(\"%s\", \"%s\")\n", badge, color);
+    card_put(buf, cap, &len, "line1 = Text(\"%s\")\n", l1);
+    card_put(buf, cap, &len, "act = Button(\"%s\", %s, \"primary\")\n",
+             btn, actline);
+    buf[len < cap ? len : cap - 1] = 0;
+    return (int)len;
+}
+
+#ifndef OUIL_GAME_DETECTOR_ONLY
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +445,7 @@
 #include "p_local.h"
 #include "p_mobj.h"
 #include "p_tick.h"
+#include "r_draw.h"
 #include "r_main.h"
 #include "r_state.h"
 #include "st_stuff.h"
@@ -257,8 +685,15 @@ void OUIL_GameRefreshHUD(void) {
      * full ST_doRefresh (background, face, arms, ammo panel), so
      * the entire status bar is intact after the visor closes.
      * (st_firsttime itself is static to st_stuff.c; the refresh
-     * argument is the supported way to force the full refresh.) */
-    if (gamestate == GS_LEVEL) ST_Drawer(false, true);
+     * argument is the supported way to force the full refresh.)
+     * R_FillBackScreen also repaints the static marble border, so
+     * a dismissed IRIS card never leaves residue on the border at
+     * any screenblocks setting (the 3D viewport itself is fully
+     * repainted by the next R_RenderPlayerView). */
+    if (gamestate == GS_LEVEL) {
+        R_FillBackScreen();
+        ST_Drawer(false, true);
+    }
 }
 
 int OUIL_GameGetTracked(char *label_buf, size_t cap,
@@ -287,3 +722,5 @@ int OUIL_GameGetTracked(char *label_buf, size_t cap,
     if (bearing_deg_out) *bearing_deg_out = t->bearing_deg;
     return 1;
 }
+
+#endif /* OUIL_GAME_DETECTOR_ONLY */

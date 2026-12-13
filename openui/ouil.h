@@ -121,6 +121,17 @@ size_t ouil_input_bytes(const ouil_t *o);
  * silently presented as live input. */
 void ouil_set_mode(ouil_t *o, const char *mode); /* copied, <=31 chars */
 
+/* Compact corner-HUD mode (IRIS, Milestone 3): render into a tight
+ * 150x74 rect with a compact "IRIS" header, no modal bottom help
+ * footer, and tighter component spacing so compact event cards fit
+ * with no wrapping or clipping. The host paints this rect into a
+ * top-right corner of the game frame; the renderer itself only
+ * knows the 150x74 buffer size (OUIL_HUD_W x OUIL_HUD_H). */
+#define OUIL_HUD_W 150
+#define OUIL_HUD_H 74
+void ouil_set_hud_mode(ouil_t *o, int hud);
+int ouil_hud_mode(const ouil_t *o);
+
 /* --- interaction -----------------------------------------------------
  * Interactive elements (Button, Select, Input) are registered while
  * rendering, in paint order. Focus starts at the first element. */

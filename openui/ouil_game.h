@@ -97,6 +97,57 @@ int OUIL_GameGetTracked(char *label_buf, size_t cap,
  * for the adapter tests via the same rule in ouil_doom.c). */
 const char *OUIL_GameCompassArrow(int bearing_deg);
 
+/* --- IRIS gameplay event detector (Milestone 3) ---------------------
+ * Pure state-diffing detector: no engine types, no heap allocation.
+ * OUIL_GamePollEvent compares *cur against the previous polled
+ * snapshot and returns the next queued event (one per call; call it
+ * once per tic and drain leftovers on later tics). Returns
+ * OUIL_EV_NONE when nothing fired. Cooldowns (in polls/tics) keep
+ * LOW_HEALTH / LOW_AMMO from spamming while a condition persists.
+ * Reset with OUIL_GameResetEvents (tests / new game). */
+typedef enum {
+    OUIL_EV_NONE = 0,
+    OUIL_EV_LEVEL_START,
+    OUIL_EV_LOW_HEALTH,
+    OUIL_EV_LOW_AMMO,
+    OUIL_EV_WEAPON_PICKUP,
+    OUIL_EV_KEY_PICKUP,
+    OUIL_EV_KILL_MILESTONE
+} ouil_game_event_type_t;
+
+#define OUIL_EV_COOLDOWN_TICS 175 /* ~5 s at 35 tics/s */
+
+typedef struct {
+    ouil_game_event_type_t type;
+    char name[24]; /* display: weapon ("SHOTGUN"), key ("BLUE KEY"),
+                      backup weapon for LOW_AMMO, map for LEVEL_START */
+    char arg[24];  /* machine arg: equip name ("shotgun") for weapon /
+                      low-ammo events, track target where relevant */
+    int value;     /* health / ammo / kills depending on type */
+    int aux;       /* total_kills (milestone) / ready weapon (low ammo) */
+} ouil_game_event_t;
+
+int OUIL_GamePollEvent(const ouil_game_state_t *cur,
+                       ouil_game_event_t *ev_out);
+void OUIL_GameResetEvents(void);
+const char *OUIL_GameEventName(ouil_game_event_type_t type);
+
+/* Best owned backup weapon (not the ready one) with usable ammo,
+ * written as display ("SHOTGUN") and equip ("shotgun") names.
+ * Preference order: shotgun, chaingun, plasma, rocket, bfg, ssg,
+ * pistol. Returns 1 when a backup exists. Pure helper. */
+int OUIL_GameBestBackup(const ouil_game_state_t *st,
+                        char *display_buf, size_t display_cap,
+                        char *equip_buf, size_t equip_cap);
+
+/* Build a compact spec-valid OpenUI Lang IRIS card for an event as
+ * NUL-terminated text in buf (the adapter streams it into ouil_t at
+ * ~2400 B/s). Every text/button line fits the 150x74 HUD with no
+ * wrapping or clipping. Returns bytes written (excluding NUL). */
+int OUIL_GameBuildEventCard(const ouil_game_event_t *ev,
+                            const ouil_game_state_t *st,
+                            char *buf, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

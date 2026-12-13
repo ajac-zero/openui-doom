@@ -131,6 +131,7 @@ struct ouil {
     size_t input_len;
     int oversized;
     int ended;
+    int hud_mode;
     char mode[32];
 
     arena_t parse_arena; /* AST + statement list */
@@ -2578,6 +2579,13 @@ void ouil_set_mode(ouil_t *o, const char *mode) {
     if (!o) return;
     snprintf(o->mode, sizeof(o->mode), "%s", mode ? mode : "LIVE");
 }
+
+void ouil_set_hud_mode(ouil_t *o, int hud) {
+    if (!o) return;
+    o->hud_mode = hud ? 1 : 0;
+}
+
+int ouil_hud_mode(const ouil_t *o) { return o ? o->hud_mode : 0; }
 
 int ouil_event_count(const ouil_t *o) { return o ? o->nevents : 0; }
 const char *ouil_event_line(const ouil_t *o, int index) {

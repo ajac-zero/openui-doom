@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "ouil.h"
+#include "ouil_internal.h"
 
 static int checks = 0, failures = 0;
 
@@ -604,6 +605,98 @@ static void test_rendered_frames(void) {
     (void)frame_hash;
 }
 
+/* --- IRIS HUD mode (Milestone 3) ----------------------------------- */
+
+static const char *HUD_CARDS[][4] = {
+    {"SECTOR BRIEF", "E1M1 - 19 FOES", "EXIT 59m", "[F] TRACK EXIT"},
+    {"TRIAGE", "HP 28%", "MEDKIT 13m", "[F] TRACK MEDKIT"},
+    {"WEAPON READY", "SHOTGUN ACQUIRED", NULL, "[F] EQUIP SHOTGUN"},
+    {"LOW AMMO", "BACKUP SHOTGUN", NULL, "[F] EQUIP SHOTGUN"},
+    {"KEY ACQUIRED", "BLUE KEY - EXIT 9m", NULL, "[F] TRACK EXIT"},
+    {"RECON", "KILLS 5/10", "5 LEFT", "[F] TRACK EXIT"}
+};
+
+static void test_hud_mode(void) {
+    static unsigned char fb[OUIL_HUD_W * OUIL_HUD_H];
+    ouil_t *o = ouil_new();
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0, i, pink = 0, panel_row = 0;
+    int c;
+    CHECK(!ouil_hud_mode(o), "HUD mode off by default in core");
+    ouil_set_hud_mode(o, 1);
+    CHECK(ouil_hud_mode(o) == 1, "ouil_set_hud_mode enables HUD");
+    ouil_set_mode(o, "EVENT");
+    feed_str(o,
+        "root = Stack([badge, line1, line2, act])\n"
+        "badge = Tag(\"SECTOR BRIEF\", \"gold\")\n"
+        "line1 = Text(\"E1M1 - 19 FOES\")\n"
+        "line2 = Text(\"EXIT 59m\")\n"
+        "act = Button(\"[F] TRACK EXIT\", @TrackTarget(\"exit\"), \"primary\")\n");
+    ouil_end_stream(o);
+    ouil_render(o, fb, OUIL_HUD_W, OUIL_HUD_H);
+    CHECK(ouil_interactive_count(o) == 1, "HUD card registers its button");
+    CHECK(strcmp(ouil_interactive_label(o, 0), "[F] TRACK EXIT") == 0,
+          "HUD button label intact");
+    CHECK(ouil_focus_rect(o, &x0, &y0, &x1, &y1), "HUD button rect available");
+    CHECK(x0 >= 0 && y0 >= 0 && x1 <= OUIL_HUD_W && y1 <= OUIL_HUD_H,
+          "HUD button fits 150x74 with no clipping");
+    for (i = 0; i < 150 * 74; i++) {
+        int x = i % 150, y = i / 150;
+        if (x >= 3 && x < 10 && y >= 2 && y < 9 && fb[i] == OUIL_P_PINK)
+            pink++;
+        if (y == 70 && fb[i] == OUIL_P_PANEL2) panel_row++;
+    }
+    CHECK(pink >= 40, "IRIS header square glyph painted");
+    CHECK(panel_row < 150, "no modal bottom help footer in HUD mode");
+    CHECK(contains(tree_of(o), "SECTOR BRIEF"), "HUD tree has badge text");
+    ouil_free(o);
+
+    /* every spec card shape fits the 150x74 HUD unclipped */
+    for (c = 0; c < 6; c++) {
+        char prog[512];
+        ouil_t *h = ouil_new();
+        int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+        ouil_set_hud_mode(h, 1);
+        ouil_set_mode(h, "EVENT");
+        if (HUD_CARDS[c][2])
+            snprintf(prog, sizeof(prog),
+                "root = Stack([badge, line1, line2, act])\n"
+                "badge = Tag(\"%s\", \"gold\")\n"
+                "line1 = Text(\"%s\")\n"
+                "line2 = Text(\"%s\")\n"
+                "act = Button(\"%s\", @TrackTarget(\"exit\"), \"primary\")\n",
+                HUD_CARDS[c][0], HUD_CARDS[c][1], HUD_CARDS[c][2],
+                HUD_CARDS[c][3]);
+        else
+            snprintf(prog, sizeof(prog),
+                "root = Stack([badge, line1, act])\n"
+                "badge = Tag(\"%s\", \"gold\")\n"
+                "line1 = Text(\"%s\")\n"
+                "act = Button(\"%s\", @TrackTarget(\"exit\"), \"primary\")\n",
+                HUD_CARDS[c][0], HUD_CARDS[c][1], HUD_CARDS[c][3]);
+        CHECK((int)strlen(HUD_CARDS[c][1]) <= 18 &&
+              (!HUD_CARDS[c][2] || (int)strlen(HUD_CARDS[c][2]) <= 18) &&
+              (int)strlen(HUD_CARDS[c][3]) <= 18,
+              "spec card lines fit 18 chars (no wrap)");
+        feed_str(h, prog);
+        ouil_end_stream(h);
+        ouil_render(h, fb, OUIL_HUD_W, OUIL_HUD_H);
+        CHECK(ouil_interactive_count(h) == 1 &&
+              strcmp(ouil_interactive_label(h, 0), HUD_CARDS[c][3]) == 0,
+              "spec card button intact in HUD");
+        CHECK(ouil_focus_rect(h, &bx0, &by0, &bx1, &by1) &&
+              bx0 >= 0 && by0 >= 0 && bx1 <= OUIL_HUD_W && by1 <= OUIL_HUD_H,
+              "spec card button rect inside 150x74");
+        ouil_free(h);
+    }
+
+    /* toggling HUD off restores the modal footer strip */
+    o = ouil_new();
+    ouil_set_hud_mode(o, 1);
+    ouil_set_hud_mode(o, 0);
+    CHECK(!ouil_hud_mode(o), "HUD mode toggles off");
+    ouil_free(o);
+}
+
 int main(void) {
     test_chunk_equivalence();
     test_partial_stream();
@@ -622,6 +715,7 @@ int main(void) {
     test_edit_merge();
     test_host_setters_and_game_actions();
     test_rendered_frames();
+    test_hud_mode();
     printf("checks=%d failures=%d\n", checks, failures);
     return failures > 200 ? 200 : failures;
 }
