@@ -41,6 +41,22 @@ import re
 import sys
 import urllib.request
 
+# Compact startup pulse emitted to the game the moment the mic is
+# hot: a single translucent green IRIS line, no button, so the
+# player knows immediately that voice is listening.
+READY_CARD = (
+    "root = Stack([badge, txt])\n"
+    'badge = Tag("IRIS", "green")\n'
+    'txt = TextContent("VOICE READY - SAY IRIS")\n'
+    "\n"
+)
+
+# Hard cap on one captured utterance: 60 chunks x 100 ms = 6.0 s.
+# Continuous background noise therefore never grows an unbounded
+# buffer (and Whisper never gets an endless stream).
+MAX_UTTERANCE_CHUNKS = 60
+CHUNK_SAMPLES = 1600  # 100 ms at 16 kHz
+
 WAKE_RE = re.compile(
     r"^(?:hey\s+|ok\s+|okay\s+|yo\s+)?"
     r"(iris|eyris|arris|i\s+risk|high\s+risk|air\s+is|our\s+is)\b[\s,]*"
@@ -434,14 +450,27 @@ def transcribe_array(model, audio):
     return " ".join(seg.text.strip() for seg in segments).strip()
 
 
+def utterance_should_stop(speech_chunks, silence_chunks):
+    """End-of-utterance test (pure, unit-testable).
+
+    Stops after 0.8 s of silence (8 chunks) OR once the capture
+    hits the hard 6.0 s cap (60 chunks), whichever comes first --
+    so continuous noise can never grow an unbounded buffer.
+    """
+    return (silence_chunks >= 8 and speech_chunks > 0) or \
+        speech_chunks >= MAX_UTTERANCE_CHUNKS
+
+
 def record_utterance(stream, np):
     """Energy-VAD capture: pre-roll + speech until 0.8 s of silence.
 
     Blocks on the sounddevice stream. Returns float32 mono samples
     at 16 kHz (pre-roll included so quiet word onsets survive).
+    Capture is hard-capped at MAX_UTTERANCE_CHUNKS (6.0 s) of
+    speech chunks; see utterance_should_stop.
     """
     from collections import deque
-    chunk = 1600  # 100 ms
+    chunk = CHUNK_SAMPLES  # 100 ms
     preroll = deque(maxlen=5)  # 0.5 s
     speech = []
     in_speech = False
@@ -463,29 +492,67 @@ def record_utterance(stream, np):
                 silence_chunks = 0
             else:
                 silence_chunks += 1
-                if silence_chunks >= 8:  # 0.8 s end of utterance
-                    break
+        if in_speech and utterance_should_stop(len(speech),
+                                                silence_chunks):
+            break
     return np.concatenate(speech) if speech else np.zeros(0, dtype=np.float32)
+
+
+def emit_output(text, stream=None):
+    """Write one protocol frame to stdout; False if the pipe broke.
+
+    When Chocolate Doom quits, the game end of the pipe closes and
+    the next write raises BrokenPipeError; the live loop treats
+    that as a clean shutdown signal instead of a traceback.
+    """
+    stream = stream if stream is not None else sys.stdout
+    try:
+        stream.write(text)
+        stream.flush()
+        return True
+    except BrokenPipeError:
+        return False
 
 
 def live_loop(model, telemetry_path, no_wake, use_llm):
     import numpy as np
     import sounddevice as sd
     print("iris: listening (16 kHz, Ctrl-C to stop)", file=sys.stderr)
-    with sd.InputStream(samplerate=16000, channels=1, dtype="float32") as stream:
-        while True:
-            audio = record_utterance(stream, np)
-            if audio.size < 6400:  # < 0.4 s: coughs/clicks, skip
-                continue
-            text = transcribe_array(model, audio)
-            print("iris: heard %r" % text, file=sys.stderr)
-            if not text:
-                continue
-            tele = load_telemetry(telemetry_path)
-            out = handle_text(text, tele, no_wake=no_wake, use_llm=use_llm)
-            if out:
-                sys.stdout.write(out)
-                sys.stdout.flush()
+    try:
+        with sd.InputStream(samplerate=16000, channels=1,
+                            dtype="float32") as stream:
+            # Mic is hot: one-line translucent startup pulse so the
+            # player knows immediately (a broken pipe here means the
+            # game already went away -- exit cleanly, no traceback).
+            if not emit_output(READY_CARD):
+                raise BrokenPipeError
+            while True:
+                audio = record_utterance(stream, np)
+                if audio.size < 6400:  # < 0.4 s: coughs/clicks, skip
+                    continue
+                text = transcribe_array(model, audio)
+                print("iris: heard %r" % text, file=sys.stderr)
+                if not text:
+                    continue
+                tele = load_telemetry(telemetry_path)
+                out = handle_text(text, tele, no_wake=no_wake,
+                                  use_llm=use_llm)
+                if out and not emit_output(out):
+                    break  # game closed the pipe: clean shutdown
+    except BrokenPipeError:
+        pass  # downstream (Chocolate Doom) went away mid-write
+    _silence_broken_stdout()
+    print("iris: stopped (game pipe closed)", file=sys.stderr)
+
+
+def _silence_broken_stdout():
+    """Point stdout at /dev/null so interpreter shutdown cannot
+    re-raise BrokenPipeError while flushing a dead pipe."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+    except Exception:
+        pass
 
 
 def main(argv=None):
@@ -523,6 +590,9 @@ def main(argv=None):
         live_loop(model, args.telemetry, args.no_wake, use_llm)
     except KeyboardInterrupt:
         print("iris: stopped", file=sys.stderr)
+    except BrokenPipeError:
+        _silence_broken_stdout()
+        print("iris: stopped (game pipe closed)", file=sys.stderr)
     return 0
 
 

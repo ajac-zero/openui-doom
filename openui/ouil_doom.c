@@ -24,6 +24,16 @@
  *   -openui-hud           IRIS non-blocking corner HUD (default)
  *   -openui-modal         blocking modal visor (tokyo demo)
  *   -openui-quit-after <s> quit after s seconds (auto runs / CI)
+ *   -openui-record-rgb <path.rgb>
+ *                         append every presented 320x200 frame as
+ *                         RGB24 (PLAYPAL-resolved) to <path.rgb>,
+ *                         recorded right after HUD compositing in
+ *                         OUIL_CaptureQueued (Milestone 5 video)
+ *   -openui-showcase      scripted ~42 s E1M1 gameplay drive
+ *                         (1470 tics: real synthetic movement /
+ *                         turning / firing through the engine event
+ *                         queue, voice-card + FLANK + radar beats);
+ *                         quits cleanly at the end
  * HUD hotkeys: F/F9 primary action, R threat radar, grave
  * dismiss/summon. Modal toggle key: grave (`~) or F9.
  * Live stdin lines that are bare action calls (e.g.
@@ -85,6 +95,10 @@ static size_t replay_len, replay_pos;
 static int replay_rate = 24;
 static int stdin_eof;
 static int auto_mode;
+static int showcase_mode;
+static FILE *record_file;
+static long record_frames;
+static void record_close(void); /* defined with the recorder below */
 static int tic_count;
 static char shot_dir[512];
 static int quit_after_tics = -1;
@@ -151,6 +165,10 @@ static int just_closed;
  * synthesize one ev_keyup / mouse release through D_PostEvent. */
 extern void OUIL_ReleaseGameKey(int scancode);
 extern void OUIL_ReleaseGameMouse(void);
+/* Milestone 5 showcase driver: post one press/release through the
+ * normal engine event queue (i_input.c, via the hooks patch), so
+ * scripted headless gameplay drives the real player/ticcmd path. */
+extern void OUIL_PostGameKey(int scancode, int down);
 
 static void release_game_owned(void) {
     int i, any_btn = 0;
@@ -590,6 +608,20 @@ void OUIL_Init(void) {
         if (sd) snprintf(shot_dir, sizeof(shot_dir), "%s", sd);
     }
     auto_mode = M_CheckParm("-openui-auto") > 0;
+    showcase_mode = M_CheckParm("-openui-showcase") > 0;
+    if (showcase_mode) { hud_mode = 1; ouil_set_hud_mode(O, 1); }
+    {
+        const char *rp = param_str("-openui-record-rgb");
+        if (rp) {
+            record_file = fopen(rp, "wb");
+            if (record_file) {
+                atexit(record_close);
+                fprintf(stderr, "[openui] record: RGB24 -> %s\n", rp);
+            } else {
+                fprintf(stderr, "[openui] record: cannot open %s\n", rp);
+            }
+        }
+    }
     {
         int secs = param_int("-openui-quit-after", 0);
         if (secs > 0) quit_after_tics = secs * 35;
@@ -958,6 +990,42 @@ static void pump_replay(void) {
     replay_pos += chunk;
 }
 
+/* --- Milestone 5 headless RGB recorder --------------------------------
+ * -openui-record-rgb <path.rgb>: every presented frame (called from
+ * OUIL_CaptureQueued, i.e. right after HUD/modal compositing and
+ * before presentation) is converted from PLAYPAL-indexed pixels to
+ * RGB24 and appended to the file: 320*200*3 bytes per frame at
+ * 35 fps. Closed cleanly via atexit on I_Quit/exit (and explicitly
+ * by the showcase script at the end of the drive). */
+static void record_close(void) {
+    if (!record_file) return;
+    fclose(record_file);
+    record_file = NULL;
+    fprintf(stderr, "[openui] record: closed (%ld frames)\n",
+            record_frames);
+}
+
+static void record_frame(unsigned char *vbuf, int w, int h,
+                         const unsigned char *pal) {
+    unsigned char row[320 * 3];
+    int x, y;
+    if (!record_file || !vbuf || !pal || w != 320 || h != 200) return;
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            unsigned char idx = vbuf[y * w + x];
+            row[x * 3 + 0] = pal[idx * 4 + 0];
+            row[x * 3 + 1] = pal[idx * 4 + 1];
+            row[x * 3 + 2] = pal[idx * 4 + 2];
+        }
+        if (fwrite(row, 1, sizeof(row), record_file) != sizeof(row)) {
+            fprintf(stderr, "[openui] record: write failed; stopping\n");
+            record_close();
+            return;
+        }
+    }
+    record_frames++;
+}
+
 static void write_ppm(const char *stage, unsigned char *idx, int w, int h,
                       const unsigned char *pal_rgba, int use_our_palette) {
     char path[1024];
@@ -1286,6 +1354,206 @@ static void auto_script(void) {
     }
 }
 
+/* --- Milestone 5 showcase drive ----------------------------------------
+ * -openui-showcase: a real, lively ~42 s (1470 tics at 35 fps) E1M1
+ * gameplay sequence driven through the engine event queue
+ * (OUIL_PostGameKey): forward/turn/fire/weapon inputs are posted
+ * exactly like a player's keys, so the view, monsters, radar blips
+ * and compass all move for real. Four acts:
+ *   Act 1 (tics 0-350):    cruise + turns, translucent radar live
+ *   Act 2 (350-700):       voice MEDKIT card + @TrackTarget medkit;
+ *                          compass tracks live as the player turns
+ *   Act 3 (700-1050):      synthetic FLANK alert mid-combat; at tic
+ *                          875 F fires the primary action (tracks the
+ *                          hostile, dismisses the card) while turning
+ *   Act 4 (1050-1470):     voice THREAT card (HP bar + [F] EQUIP
+ *                          SHOTGUN); at tic 1330 radar toggles off and
+ *                          tracking clears for a clean final lap
+ * Ends by closing the RGB recorder and quitting (I_Quit). */
+#define OUIL_SHOWCASE_TICS 1470
+static int showcase_started;
+static int showcase_t0;
+static int sc_beat_medkit, sc_beat_flank, sc_beat_f1;
+static int sc_beat_threat, sc_beat_f2, sc_beat_clean;
+static unsigned char synth_down[OUIL_NUM_SCANCODES];
+
+static void synth_key(int scancode, int down) {
+    if (scancode < 0 || scancode >= OUIL_NUM_SCANCODES) return;
+    if (synth_down[scancode] == (unsigned char)(down ? 1 : 0)) return;
+    synth_down[scancode] = down ? 1 : 0;
+    OUIL_PostGameKey(scancode, down);
+}
+
+static void synth_release_all(void) {
+    int i;
+    for (i = 0; i < OUIL_NUM_SCANCODES; i++) synth_key(i, 0);
+}
+
+static void showcase_drive(int t) {
+    int fwd = 1, left = 0, right = 0, fire = 0;
+    if ((t >= 35 && t < 50) || (t >= 210 && t < 228) ||
+        (t >= 520 && t < 538) || (t >= 1150 && t < 1168))
+        left = 1;
+    if ((t >= 120 && t < 138) || (t >= 300 && t < 318) ||
+        (t >= 800 && t < 818) || (t >= 1400 && t < 1418))
+        right = 1;
+    if (t >= 350 && t < 382) { fwd = 1; right = 1; } /* turn to medkit */
+    if (t >= 700 && t < 735) { fwd = 1; right = 1; } /* combat near flank */
+    if (t >= 875 && t < 908) { fwd = 1; left = 1; }  /* swing onto hostile */
+    if (t > 120) fire = (t % 70) < 16; /* periodic pistol bursts */
+    synth_key(SDL_SCANCODE_UP, fwd);
+    synth_key(SDL_SCANCODE_LEFT, left);
+    synth_key(SDL_SCANCODE_RIGHT, right);
+    synth_key(SDL_SCANCODE_LCTRL, fire);
+    /* brief fist/pistol swaps so the weapon visibly changes */
+    synth_key(SDL_SCANCODE_1, t >= 180 && t < 185);
+    synth_key(SDL_SCANCODE_2, t >= 240 && t < 245);
+}
+
+static void showcase_script(void) {
+    int t;
+    ouil_game_state_t st;
+    ouil_game_event_t ev;
+    char card[1024];
+    if (!showcase_mode || !hud_mode || !O) return;
+    if (!showcase_started) {
+        if (!game_in_level()) return;
+        showcase_started = 1;
+        showcase_t0 = tic_count;
+        fprintf(stderr, "[openui] showcase: drive started (tic %d)\n",
+                tic_count);
+    }
+    t = tic_count - showcase_t0;
+    if (t < 0) return;
+    if (t >= OUIL_SHOWCASE_TICS) {
+        synth_release_all();
+        record_close();
+        fprintf(stderr, "[openui] showcase: done (%d tics); quitting\n", t);
+        I_Quit();
+        return;
+    }
+    if (!sc_beat_medkit && t >= 350) { /* Act 2: voice medkit card */
+        int dist = 13, bearing = 30;
+        const char *dir = "RIGHT";
+        sc_beat_medkit = 1;
+        memset(&st, 0, sizeof(st));
+        OUIL_GameSample(&st);
+        if (st.nearest_medkit.found) {
+            dist = st.nearest_medkit.dist;
+            bearing = st.nearest_medkit.bearing_deg;
+        }
+        if (bearing > 15) dir = "RIGHT";
+        else if (bearing < -15) dir = "LEFT";
+        else dir = "AHEAD";
+        snprintf(card, sizeof(card),
+                 "root = Stack([badge, txt, act])\n"
+                 "badge = Tag(\"MEDKIT\", \"green\")\n"
+                 "txt = TextContent(\"MEDKIT %dm %s\")\n"
+                 "act = Button(\"[F] TRACK\", @TrackTarget(\"medkit\"), \"primary\")\n",
+                 dist, dir);
+        iris_dismiss();
+        iris_queue_card(card, strlen(card));
+        OUIL_GameExec("TrackTarget", "medkit");
+        fprintf(stderr, "[openui] showcase: voice medkit card\n");
+    }
+    if (!sc_beat_flank && t >= 700) { /* Act 3: real FLANK alert */
+        sc_beat_flank = 1;
+        memset(&st, 0, sizeof(st));
+        OUIL_GameSample(&st);
+        st.flank_count = 1;
+        st.flank_dist_m = 8;
+        st.flank_bearing = -170;
+        memset(&ev, 0, sizeof(ev));
+        ev.type = OUIL_EV_FLANK;
+        snprintf(ev.name, sizeof(ev.name), "FLANK");
+        snprintf(ev.arg, sizeof(ev.arg), "enemy");
+        ev.value = 8;
+        ev.aux = -170;
+        emit_event_ndjson(&ev, &st);
+        iris_queue_event(&ev, &st);
+        fprintf(stderr, "[openui] showcase: FLANK alert\n");
+    }
+    if (!sc_beat_f1 && t >= 875) { /* Act 3: F tracks, card dismisses */
+        sc_beat_f1 = 1;
+        iris_primary_action();
+        fprintf(stderr, "[openui] showcase: F -> track hostile\n");
+    }
+    if (!sc_beat_threat && t >= 1050) { /* Act 4: voice threat card */
+        int hp = 63, dist = 12, bearing = -170;
+        const char *dir = "BEHIND";
+        sc_beat_threat = 1;
+        memset(&st, 0, sizeof(st));
+        OUIL_GameSample(&st);
+        if (st.health > 0) hp = st.health;
+        if (st.nearest_enemy.found) {
+            dist = st.nearest_enemy.dist;
+            bearing = st.nearest_enemy.bearing_deg;
+        }
+        if (bearing >= -15 && bearing <= 15) dir = "AHEAD";
+        else if (bearing > 15 && bearing < 115) dir = "RIGHT";
+        else if (bearing < -15 && bearing > -115) dir = "LEFT";
+        else dir = "BEHIND";
+        snprintf(card, sizeof(card),
+                 "root = Stack([badge, row, act])\n"
+                 "badge = Tag(\"THREAT\", \"red\")\n"
+                 "row = Row([txt, hp])\n"
+                 "txt = TextContent(\"%dm %s\")\n"
+                 "hp = Progress(\"HP %d\", %d, 100)\n"
+                 "act = Button(\"[F] EQUIP SHOTGUN\", @EquipWeapon(\"shotgun\"), \"primary\")\n",
+                 dist, dir, hp, hp);
+        iris_dismiss();
+        iris_queue_card(card, strlen(card));
+        fprintf(stderr, "[openui] showcase: voice threat card\n");
+    }
+    if (!sc_beat_f2 && t >= 1230) { /* Act 4: F runs the equip button */
+        sc_beat_f2 = 1;
+        iris_primary_action();
+        fprintf(stderr, "[openui] showcase: F -> equip shotgun\n");
+    }
+    if (!sc_beat_clean && t >= 1330) { /* Act 4: radar off, clean view */
+        sc_beat_clean = 1;
+        iris_dismiss();
+        OUIL_GameExec("TrackTarget", "none");
+        OUIL_GameExec("ToggleRadar", "");
+        OUIL_GameRefreshHUD();
+        fprintf(stderr, "[openui] showcase: radar off, clean gameplay\n");
+    }
+    showcase_drive(t);
+}
+
+/* Modal RGB clip driver (Milestone 5, Tokyo demo): when recording a
+ * modal replay, open the visor shortly after launch and press a few
+ * real buttons on a schedule so Tabs/cards/chart/buttons visibly
+ * update across the 10 s clip. Quitting is via -openui-quit-after. */
+static int modal_opened;
+static void record_modal_script(void) {
+    int b = -1;
+    if (!record_file || hud_mode || !replay_mode || !O) return;
+    if (!open_flag) {
+        if (!modal_opened && tic_count >= 8) {
+            modal_opened = 1;
+            set_open(1);
+            fprintf(stderr, "[openui] record: modal visor opened\n");
+        }
+        return;
+    }
+    if (tic_count == 90) b = find_label("Sunday");
+    else if (tic_count == 170) b = find_label("+Y1000 food");
+    else if (tic_count == 230) b = find_label("+Y1000 fun");
+    else if (tic_count == 290) b = find_label("Saturday");
+    /* scroll so the budget BarChart / cards pass through the
+     * 152px-tall visor during the clip, then back to the top */
+    if (tic_count == 205) ouil_scroll(O, 150);
+    else if (tic_count == 265) ouil_scroll(O, 170);
+    else if (tic_count == 325) ouil_scroll(O, -320);
+    if (b >= 0) {
+        ouil_activate(O, b);
+        log_new_events();
+        fprintf(stderr, "[openui] record: modal button %d at tic %d\n",
+                b, tic_count);
+    }
+}
+
 void OUIL_Pump(void) {
     if (!O) return;
     tic_count++;
@@ -1300,6 +1568,8 @@ void OUIL_Pump(void) {
      * itself caches the scan; the compass samples on demand) */
     if (tic_count % 3 == 0) sync_game_state();
     log_new_events();
+    showcase_script();
+    record_modal_script();
     auto_script();
     if (quit_after_tics > 0 && tic_count >= quit_after_tics) {
         fprintf(stderr, "[openui] quit-after reached\n");
@@ -1472,6 +1742,9 @@ void OUIL_CaptureQueued(unsigned char *vbuf, int w, int h,
                   (const unsigned char *)palette_rgba, 0);
         e->done = 1;
     }
+    /* Milestone 5: record the fully composited presented frame
+     * (HUD card + radar + compass, or the modal visor) as RGB24. */
+    record_frame(vbuf, w, h, (const unsigned char *)palette_rgba);
 }
 
 /* Viewport anchor with headless fallback: engine values when the

@@ -808,8 +808,8 @@ static void paint_hud_chrome(rctx_t *c) {
 
 static void paint_chrome(rctx_t *c) {
     const char *mode = ouil_mode_str(c->o);
-    if (c->hud) { paint_hud_chrome(c); return; }
     int badge_col = OUIL_P_DIM;
+    if (c->hud) { paint_hud_chrome(c); return; }
     if (strcmp(mode, "LIVE") == 0) badge_col = OUIL_P_CYAN;
     else if (strcmp(mode, "REPLAY") == 0) badge_col = OUIL_P_GOLD;
     else if (strcmp(mode, "ENDED") == 0) badge_col = OUIL_P_FAINT;
