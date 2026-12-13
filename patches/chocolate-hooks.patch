@@ -58,7 +58,7 @@ index 091aa6b..8535e51 100644
  {
      text_input_enabled = true;
 diff --git a/src/i_video.c b/src/i_video.c
-index 6ff3b80..65a34bb 100644
+index 6ff3b80..1903155 100644
 --- a/src/i_video.c
 +++ b/src/i_video.c
 @@ -39,6 +39,7 @@
@@ -140,7 +140,7 @@ index 6ff3b80..65a34bb 100644
      {
          I_ReadMouse();
      }
-@@ -769,6 +801,19 @@ void I_FinishUpdate (void)
+@@ -769,6 +801,20 @@ void I_FinishUpdate (void)
      // Draw disk icon before blit, if necessary.
      V_DrawDiskIcon();
  
@@ -153,14 +153,15 @@ index 6ff3b80..65a34bb 100644
 +    else
 +    {
 +        OUIL_PostCloseClear(I_VideoBuffer, SCREENWIDTH, SCREENHEIGHT);
-+        OUIL_CaptureGameFrame(I_VideoBuffer, SCREENWIDTH, SCREENHEIGHT,
-+                              palette);
++        OUIL_PaintHint(I_VideoBuffer, SCREENWIDTH, SCREENHEIGHT, palette);
 +    }
++    // Fulfil queued captures from the composed frame, before present
++    OUIL_CaptureQueued(I_VideoBuffer, SCREENWIDTH, SCREENHEIGHT, palette);
 +
      if (palette_to_set)
      {
          SDL_SetPaletteColors(screenbuffer->format->palette, palette, 0, 256);
-@@ -1506,6 +1551,9 @@ void I_InitGraphics(void)
+@@ -1506,6 +1552,9 @@ void I_InitGraphics(void)
  
      initialized = true;
  

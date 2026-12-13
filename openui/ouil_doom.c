@@ -29,6 +29,8 @@
 #include "SDL.h"
 
 #include "../m_argv.h"
+/* defined once in ouil_render.c (public-domain font8x8_basic.h) */
+extern char font8x8_basic[128][8];
 #include "ouil.h"
 
 extern void I_Quit(void);
@@ -51,6 +53,13 @@ static unsigned char frame_idx[320 * 200];
 static unsigned char render_lut[256];
 static unsigned char last_palette[256 * 4];
 static int lut_valid;
+static int ever_opened;
+
+/* Queued presented-frame captures (auto script): fulfilled from the
+ * actual I_VideoBuffer after composition, before present. */
+typedef struct { char stage[40]; int done; int wait; } cap_entry_t;
+static cap_entry_t cap_queue[16];
+static int cap_queue_len;
 
 /* --- SDL-boundary input ownership -----------------------------------
  * The game, the overlay, and nobody must disagree about who holds a
@@ -178,7 +187,7 @@ int OUIL_IsOpen(void) { return open_flag; }
 
 static void set_open(int on) {
     if (on == open_flag) return;
-    if (on) release_game_owned(); /* unstick game-held keys/buttons once */
+    if (on) { release_game_owned(); ever_opened = 1; }
     open_flag = on;
     if (!on) just_closed = 1;
     fprintf(stderr, "[openui] %s\n", on ? "overlay open" : "overlay closed, game input restored");
@@ -306,6 +315,11 @@ static void pump_live(void) {
 
 static void pump_replay(void) {
     size_t chunk;
+    /* The replay clock runs only while the overlay is visible:
+     * it starts at first open, pauses while closed (no catch-up
+     * burst on reopen; position and user edits are preserved).
+     * Live stdin is never gated (see pump_live). */
+    if (!open_flag) return;
     if (!replay_data || replay_pos >= replay_len) {
         if (replay_data && !stdin_eof) {
             stdin_eof = 1;
@@ -350,83 +364,145 @@ static void write_ppm(const char *stage, unsigned char *idx, int w, int h,
 }
 
 static int find_label(const char *label) {
+    /* Search the registry built by the last presented frame; the
+     * auto script only acts after a captured presented frame, so
+     * this never needs a scratch re-render. */
     int i;
-    unsigned char scratch[320 * 200];
-    ouil_render(O, scratch, 320, 200);
     for (i = 0; i < ouil_interactive_count(O); i++)
         if (strcmp(ouil_interactive_label(O, i), label) == 0) return i;
     return -1;
 }
 
-static const unsigned char *last_pal_rgba;
-static int last_pal_w, last_pal_h;
-
-static void auto_shot(const char *stage) {
-    unsigned char scratch[320 * 200];
-    memset(scratch, 0, sizeof(scratch));
-    if (open_flag) {
-        ouil_render(O, scratch, 320, 200);
-        write_ppm(stage, scratch, 320, 200, NULL, 1);
-    } else if (last_pal_rgba) {
-        /* game frame as quantized would be wrong here; caller dumps
-         * the raw video buffer through the dedicated path below */
-        (void)last_pal_rgba;
-        (void)last_pal_w; (void)last_pal_h;
-    }
+static void queue_capture(const char *stage, int wait_frames) {
+    int i;
+    for (i = 0; i < cap_queue_len; i++)
+        if (strcmp(cap_queue[i].stage, stage) == 0) return;
+    if (cap_queue_len >= 16) return;
+    snprintf(cap_queue[cap_queue_len].stage,
+             sizeof(cap_queue[cap_queue_len].stage), "%s", stage);
+    cap_queue[cap_queue_len].done = 0;
+    cap_queue[cap_queue_len].wait = wait_frames;
+    cap_queue_len++;
 }
+
+static int capture_done(const char *stage) {
+    int i;
+    for (i = 0; i < cap_queue_len; i++)
+        if (strcmp(cap_queue[i].stage, stage) == 0)
+            return cap_queue[i].done;
+    return 0;
+}
+
+static int auto_stage;
+static int auto_quit_tic;
 
 static void auto_script(void) {
     int b;
     if (!auto_mode) return;
-    if (tic_count == 60) auto_shot("01-streaming");
-    if (tic_count == 62) {
-        /* finish the replay immediately, then render the full page */
-        if (replay_data && replay_pos < replay_len) {
-            ouil_feed(O, replay_data + replay_pos, replay_len - replay_pos);
-            replay_pos = replay_len;
-        }
-        if (!stdin_eof) { stdin_eof = 1; ouil_end_stream(O); }
-        ouil_set_mode(O, "REPLAY");
-    }
-    if (tic_count == 80) auto_shot("02-full");
-    if (tic_count == 100) {
-        b = find_label("+Y1000 food");
-        if (b >= 0) ouil_activate(O, b);
-        b = find_label("+Y1000 food");
-        if (b >= 0) ouil_activate(O, b);
-        log_new_events();
-    }
-    if (tic_count == 120) auto_shot("03-after-food-x2");
-    if (tic_count == 140) {
-        b = find_label("area");
-        if (b >= 0) ouil_activate(O, b);
-        b = find_label("Sunday");
-        if (b >= 0) ouil_activate(O, b);
-        log_new_events();
-    }
-    if (tic_count == 160) auto_shot("04-sunday-shinjuku");
-    if (tic_count == 180) {
-        b = find_label("note");
-        if (b >= 0) {
-            ouil_activate(O, b);
-            ouil_key(O, OUIL_KEY_CHAR, 'r');
-            ouil_key(O, OUIL_KEY_CHAR, 'a');
-            ouil_key(O, OUIL_KEY_CHAR, 'm');
-            ouil_key(O, OUIL_KEY_CHAR, 'e');
-            ouil_key(O, OUIL_KEY_CHAR, 'n');
-        }
-    }
-    if (tic_count == 200) auto_shot("05-note-typed");
-    if (tic_count == 220) {
-        b = find_label("Book this plan");
-        if (b >= 0) ouil_activate(O, b);
-        log_new_events();
-    }
-    if (tic_count == 240) auto_shot("06-booked");
-    if (tic_count == 280) set_open(0);
-    if (tic_count == 330) {
-        fprintf(stderr, "[openui] auto script done; quitting\n");
+    if (tic_count > 35 * 90) { /* safety: never hang a smoke run */
+        fprintf(stderr, "[openui] auto script timeout; quitting\n");
         I_Quit();
+        return;
+    }
+    /* Each stage waits for its presented-frame capture before the
+     * next action; the replay is never force-fed to fake streaming. */
+    switch (auto_stage) {
+        case 0: /* let it stream visibly, then capture the partial frame */
+            if (tic_count >= 60) {
+                queue_capture("01-streaming", 0);
+                auto_stage = 1;
+            }
+            break;
+        case 1:
+            if (capture_done("01-streaming")) auto_stage = 2;
+            break;
+        case 2: /* natural replay completion only (pump_replay) */
+            if (!replay_data || replay_pos >= replay_len) {
+                queue_capture("02-full", 0);
+                auto_stage = 3;
+            }
+            break;
+        case 3:
+            if (capture_done("02-full")) {
+                b = find_label("+Y1000 food");
+                if (b >= 0) ouil_activate(O, b);
+                b = find_label("+Y1000 food");
+                if (b >= 0) ouil_activate(O, b);
+                log_new_events();
+                auto_stage = 4;
+            }
+            break;
+        case 4:
+            queue_capture("03-after-food-x2", 0);
+            auto_stage = 5;
+            break;
+        case 5:
+            if (capture_done("03-after-food-x2")) {
+                b = find_label("area");
+                if (b >= 0) ouil_activate(O, b);
+                b = find_label("Sunday");
+                if (b >= 0) ouil_activate(O, b);
+                log_new_events();
+                auto_stage = 6;
+            }
+            break;
+        case 6:
+            queue_capture("04-sunday-shinjuku", 0);
+            auto_stage = 7;
+            break;
+        case 7:
+            if (capture_done("04-sunday-shinjuku")) {
+                b = find_label("note");
+                if (b >= 0) {
+                    ouil_activate(O, b);
+                    ouil_key(O, OUIL_KEY_CHAR, 'r');
+                    ouil_key(O, OUIL_KEY_CHAR, 'a');
+                    ouil_key(O, OUIL_KEY_CHAR, 'm');
+                    ouil_key(O, OUIL_KEY_CHAR, 'e');
+                    ouil_key(O, OUIL_KEY_CHAR, 'n');
+                }
+                auto_stage = 8;
+            }
+            break;
+        case 8:
+            queue_capture("05-note-typed", 0);
+            auto_stage = 9;
+            break;
+        case 9:
+            if (capture_done("05-note-typed")) {
+                b = find_label("Book this plan");
+                if (b >= 0) ouil_activate(O, b);
+                log_new_events();
+                auto_stage = 10;
+            }
+            break;
+        case 10:
+            queue_capture("06-booked", 0);
+            auto_stage = 11;
+            break;
+        case 11:
+            if (capture_done("06-booked")) {
+                set_open(0);
+                /* wait a few presented frames past the close-clear
+                 * so the capture is a real restored game frame */
+                queue_capture("07-game-restored", 3);
+                auto_stage = 12;
+            }
+            break;
+        case 12:
+            if (capture_done("07-game-restored")) {
+                auto_quit_tic = tic_count + 20;
+                auto_stage = 13;
+            }
+            break;
+        case 13:
+            if (tic_count >= auto_quit_tic) {
+                fprintf(stderr, "[openui] auto script done; quitting\n");
+                I_Quit();
+            }
+            break;
+        default:
+            break;
     }
 }
 
@@ -442,33 +518,33 @@ void OUIL_Pump(void) {
     }
 }
 
+static void ensure_lut(const unsigned char *pal) {
+    int c, p;
+    if (lut_valid && memcmp(last_palette, pal, 256 * 4) == 0) return;
+    for (c = 0; c < 256; c++) {
+        unsigned char r, g, b;
+        long best = 1L << 60;
+        int bestp = 0;
+        ouil_palette_rgb(c, &r, &g, &b);
+        for (p = 0; p < 256; p++) {
+            long dr = (long)r - pal[p * 4 + 0];
+            long dg = (long)g - pal[p * 4 + 1];
+            long db = (long)b - pal[p * 4 + 2];
+            long d = dr * dr + dg * dg + db * db;
+            if (d < best) { best = d; bestp = p; }
+        }
+        render_lut[c] = (unsigned char)bestp;
+    }
+    memcpy(last_palette, pal, 256 * 4);
+    lut_valid = 1;
+}
+
 void OUIL_Render(unsigned char *vbuf, int w, int h,
                  const void *palette_rgba) {
     const unsigned char *pal = (const unsigned char *)palette_rgba;
     int i;
     if (!O || !open_flag || !vbuf || !pal) return;
-    last_pal_rgba = pal;
-    last_pal_w = w; last_pal_h = h;
-
-    if (!lut_valid || memcmp(last_palette, pal, 256 * 4) != 0) {
-        int c, p;
-        for (c = 0; c < 256; c++) {
-            unsigned char r, g, b;
-            long best = 1L << 60;
-            int bestp = 0;
-            ouil_palette_rgb(c, &r, &g, &b);
-            for (p = 0; p < 256; p++) {
-                long dr = (long)r - pal[p * 4 + 0];
-                long dg = (long)g - pal[p * 4 + 1];
-                long db = (long)b - pal[p * 4 + 2];
-                long d = dr * dr + dg * dg + db * db;
-                if (d < best) { best = d; bestp = p; }
-            }
-            render_lut[c] = (unsigned char)bestp;
-        }
-        memcpy(last_palette, pal, 256 * 4);
-        lut_valid = 1;
-    }
+    ensure_lut(pal);
 
     if (w == 320 && h == 200) {
         ouil_render(O, frame_idx, w, h);
@@ -498,18 +574,55 @@ void OUIL_PostCloseClear(unsigned char *vbuf, int w, int h) {
     memset(vbuf, 0, (size_t)w * (size_t)h);
 }
 
-static int game_frame_taken;
-static int closed_frames;
+/* Fulfil queued captures from the actual framebuffer after
+ * composition (overlay painted if open, game if closed), using
+ * the actual current palette, before presentation. Called every
+ * I_FinishUpdate; a no-op when the queue is empty. */
+void OUIL_CaptureQueued(unsigned char *vbuf, int w, int h,
+                        const void *palette_rgba) {
+    int i;
+    if (!vbuf || !palette_rgba || w != 320 || h != 200) return;
+    for (i = 0; i < cap_queue_len; i++) {
+        cap_entry_t *e = &cap_queue[i];
+        if (e->done) continue;
+        if (e->wait > 0) { e->wait--; continue; }
+        write_ppm(e->stage, vbuf, w, h,
+                  (const unsigned char *)palette_rgba, 0);
+        e->done = 1;
+    }
+}
 
-void OUIL_CaptureGameFrame(unsigned char *vbuf, int w, int h,
-                           const void *palette_rgba) {
-    if (!auto_mode || game_frame_taken) return;
-    if (!shot_dir[0] || !vbuf || w != 320 || h != 200) return;
-    if (tic_count < 290) return;
-    /* wait for several fully-redrawn game frames after close so no
-     * overlay pixels survive in the capture */
-    if (++closed_frames < 20) return;
-    game_frame_taken = 1;
-    write_ppm("07-game-restored", vbuf, w, h,
-              (const unsigned char *)palette_rgba, 0);
+/* First-open hint for replay demos: a small strip painted into the
+ * game frame (after game composition, before present) until the
+ * overlay has been opened once. */
+void OUIL_PaintHint(unsigned char *vbuf, int w, int h,
+                    const void *palette_rgba) {
+    const char *msg = "press ` or F9 for the OpenUI demo";
+    int tw, x, y, i, xx, yy;
+    unsigned char bg, fg;
+    if (!O || !replay_mode || ever_opened || !vbuf || !palette_rgba ||
+        w != 320 || h != 200)
+        return;
+    ensure_lut((const unsigned char *)palette_rgba);
+    tw = (int)strlen(msg) * 8;
+    x = (w - tw) / 2;
+    y = h - 48;
+    bg = render_lut[OUIL_P_BLACK];
+    fg = render_lut[OUIL_P_GOLD];
+    for (yy = y - 3; yy < y + 11; yy++)
+        for (xx = x - 5; xx < x + tw + 5; xx++)
+            if (xx >= 0 && xx < w && yy >= 0 && yy < h)
+                vbuf[yy * w + xx] = bg;
+    for (i = 0; msg[i]; i++) {
+        unsigned char ch = (unsigned char)msg[i];
+        int gx, gy;
+        if (ch >= 128) ch = '?';
+        for (gy = 0; gy < 8; gy++) {
+            unsigned char bits = (unsigned char)font8x8_basic[ch][gy];
+            for (gx = 0; gx < 8; gx++) {
+                if ((bits >> gx) & 1)
+                    vbuf[(y + gy) * w + (x + i * 8 + gx)] = fg;
+            }
+        }
+    }
 }

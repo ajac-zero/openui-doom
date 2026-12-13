@@ -40,8 +40,12 @@ void OUIL_Render(unsigned char *vbuf, int w, int h,
 /* Clear the framebuffer once on the first closed frame. */
 void OUIL_PostCloseClear(unsigned char *vbuf, int w, int h);
 
-/* During -openui-auto, capture the restored game frame once. */
-void OUIL_CaptureGameFrame(unsigned char *vbuf, int w, int h,
-                           const void *palette_rgba);
+/* Fulfil queued auto-script captures from the presented frame. */
+void OUIL_CaptureQueued(unsigned char *vbuf, int w, int h,
+                        const void *palette_rgba);
+
+/* Paint the first-open hint (replay demos, until first open). */
+void OUIL_PaintHint(unsigned char *vbuf, int w, int h,
+                    const void *palette_rgba);
 
 #endif
