@@ -218,6 +218,27 @@ void ouil_render(ouil_t *o, unsigned char *fb, int w, int h);
 void ouil_render_rgb(ouil_t *o, unsigned char *rgb, int w, int h,
                      unsigned char *scratch_idx);
 
+/* --- host-registered custom functions (spec section 3.5) -------------
+ * Parameter type codes for ouil_register_fn(): */
+enum {
+    OUIL_T_ANY = 0,
+    OUIL_T_STR = 1,
+    OUIL_T_NUM = 2,
+    OUIL_T_BOOL = 3,
+    OUIL_T_ARR = 4,
+    OUIL_T_OBJ = 5
+};
+
+typedef int (*ouil_custom_fn_t)(int argc, const char *const *argv,
+                                char *out_buf, size_t out_cap, void *ud);
+
+/* Register a host custom function invoked as @Name(...) in OpenUI Lang.
+ * param_types[0..nparams-1] are OUIL_T_*; required_count is the number of
+ * required leading parameters. Returns 0 on success, -1 on failure. */
+int ouil_register_fn(ouil_t *o, const char *name,
+                     int nparams, const int *param_types, int required_count,
+                     ouil_custom_fn_t cb, void *ud);
+
 /* Debug dump of the evaluated root tree (tests). Writes a compact
  * S-expression-ish tree; returns bytes written. */
 int ouil_dump_tree(ouil_t *o, char *buf, size_t cap);

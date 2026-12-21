@@ -78,9 +78,9 @@ and a successful equip/target pick closes it back to gameplay.
   built-ins, `@Each` capture, select/input binding, edit merge,
   deterministic frames), also clean under ASan/UBSan.
 - Official conformance fixtures (thesysdev/openui @ `d347e54`),
-  54 cases: **51 pass** (root tree, error codes, and final state
-  match), 3 excluded by design (they need host-provided custom
-  library functions, which this client deliberately does not offer).
+  54 cases: **54 / 54 pass** (100% -- root tree, error codes, and
+  final state match across all fixtures, including host-registered
+  custom functions via ouil_register_fn).
   Run `scripts/test.sh` to reproduce.
 - Real engine: `scripts/demo.sh auto` builds and runs the patched
   binary headless against Freedoom and captures 5 Milestone-4

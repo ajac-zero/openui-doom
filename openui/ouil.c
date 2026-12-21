@@ -143,6 +143,16 @@ struct ouil {
 
     mutation_rt_t *muts; int nmuts, muts_cap;
 
+    struct ouil_custom_fn {
+        char name[64];
+        int nparams;
+        int param_types[8];
+        int required_count;
+        ouil_custom_fn_t cb;
+        void *ud;
+    } custom_fns[16];
+    int ncustom_fns;
+
     char *events[64]; int nevents;
     char *errors[64]; int nerrors;
 
@@ -1943,6 +1953,9 @@ static value_t eval_component(eval_ctx_t *ctx, expr_t *e) {
             if (required) return v; /* not yet / broken: drop component */
             continue;
         }
+        if (v.kind == V_NULL && !required) {
+            continue;
+        }
         if (!type_ok(prop_type(spec->name, prop), &v) ||
             !enum_ok(spec->name, prop, &v)) {
             diag(o, "type-mismatch", ctx->stmt_name, prop);
@@ -2090,6 +2103,66 @@ static value_t eval_call(eval_ctx_t *ctx, expr_t *e, int value_pos) {
              * to OUIL_GameExec */
             if (ctx->default_mode) return ev_simple(o, V_NULL);
             return make_action(o, ctx, n, e);
+        }
+        {
+            int fi;
+            for (fi = 0; fi < o->ncustom_fns; fi++) {
+                const struct ouil_custom_fn *fn = &o->custom_fns[fi];
+                if (strcmp(fn->name, n) != 0) continue;
+                if (e->nargs > fn->nparams) {
+                    diag(o, "excess-args", ctx->stmt_name, "extra arguments dropped");
+                }
+                if (e->nargs < fn->required_count) {
+                    diag(o, "missing-required", ctx->stmt_name, fn->name);
+                    return ev_simple(o, V_NULL);
+                }
+                {
+                    int use = e->nargs < fn->nparams ? e->nargs : fn->nparams;
+                    int ai;
+                    value_t av[8];
+                    const char *argv[8];
+                    char num_bufs[8][64];
+                    char out_buf[4096];
+                    for (ai = 0; ai < use; ai++) {
+                        av[ai] = eval_expr(ctx, e->args[ai], 1);
+                    }
+                    for (ai = 0; ai < use; ai++) {
+                        vkind_t k = av[ai].kind;
+                        if (ai < fn->required_count && (k == V_NULL || k == V_UNRESOLVED)) {
+                            return ev_simple(o, V_NULL);
+                        }
+                        if (k != V_NULL && k != V_UNRESOLVED && fn->param_types[ai] != OUIL_T_ANY) {
+                            int want = fn->param_types[ai];
+                            int ok = (want == OUIL_T_STR && k == V_STR) ||
+                                     (want == OUIL_T_NUM && k == V_NUM) ||
+                                     (want == OUIL_T_BOOL && k == V_BOOL) ||
+                                     (want == OUIL_T_ARR && k == V_ARR) ||
+                                     (want == OUIL_T_OBJ && k == V_OBJ);
+                            if (!ok) {
+                                diag(o, "type-mismatch", ctx->stmt_name, fn->name);
+                                return ev_simple(o, V_NULL);
+                            }
+                        }
+                        if (k == V_STR) {
+                            argv[ai] = av[ai].str ? av[ai].str : "";
+                        } else if (k == V_NUM) {
+                            snprintf(num_bufs[ai], sizeof(num_bufs[ai]), "%.15g", av[ai].num);
+                            argv[ai] = num_bufs[ai];
+                        } else if (k == V_BOOL) {
+                            argv[ai] = av[ai].boolean ? "true" : "false";
+                        } else {
+                            argv[ai] = NULL;
+                        }
+                    }
+                    out_buf[0] = 0;
+                    if (fn->cb && fn->cb(use, argv, out_buf, sizeof(out_buf), fn->ud)) {
+                        value_t rv = ev_simple(o, V_STR);
+                        rv.str = arena_strdup(&o->eval_arena, out_buf);
+                        return rv;
+                    }
+                    return ev_simple(o, V_NULL);
+                }
+            }
         }
         {
             char msg[128];
@@ -3323,3 +3396,29 @@ void ouil_merge_patch(ouil_t *o, const char *patch, size_t len) {
 
 
 
+
+int ouil_register_fn(ouil_t *o, const char *name,
+                     int nparams, const int *param_types, int required_count,
+                     ouil_custom_fn_t cb, void *ud) {
+    struct ouil_custom_fn *fn;
+    int i;
+    if (!o || !name || !name[0] || !cb) return -1;
+    if (nparams < 0 || nparams > 8 || required_count < 0 || required_count > nparams) return -1;
+    for (i = 0; i < o->ncustom_fns; i++) {
+        if (strcmp(o->custom_fns[i].name, name) == 0) {
+            fn = &o->custom_fns[i];
+            goto fill;
+        }
+    }
+    if (o->ncustom_fns >= 16) return -1;
+    fn = &o->custom_fns[o->ncustom_fns++];
+fill:
+    snprintf(fn->name, sizeof(fn->name), "%s", name);
+    fn->nparams = nparams;
+    fn->required_count = required_count;
+    for (i = 0; i < nparams; i++)
+        fn->param_types[i] = param_types ? param_types[i] : OUIL_T_ANY;
+    fn->cb = cb;
+    fn->ud = ud;
+    return 0;
+}

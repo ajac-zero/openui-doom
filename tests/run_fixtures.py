@@ -229,9 +229,6 @@ def main():
         name = str(d.relative_to(spec_dir))
         expected = json.loads((d / "expected.json").read_text())
         src = case.read_text()
-        if custom_fns and any(f"@{fn}(" in src for fn in custom_fns):
-            results.append((name, "excluded-custom-function", "", ""))
-            continue
         patch = d / "patch.oui"
         chunks = d / "chunks.json"
         try:

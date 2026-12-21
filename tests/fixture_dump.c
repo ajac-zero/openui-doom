@@ -5,6 +5,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ouil.h"
+#include <ctype.h>
+
+static int fn_upper(int argc, const char *const *argv,
+                    char *out_buf, size_t out_cap, void *ud) {
+    size_t i = 0;
+    const char *s = (argc > 0 && argv[0]) ? argv[0] : "";
+    (void)ud;
+    while (s[i] && i + 1 < out_cap) {
+        out_buf[i] = (char)toupper((unsigned char)s[i]);
+        i++;
+    }
+    out_buf[i] = 0;
+    return 1;
+}
+
 
 static char *read_all(FILE *f, size_t *out_len) {
     size_t cap = 65536, len = 0;
@@ -24,6 +39,7 @@ int main(int argc, char **argv) {
     static char tree[262144];
     int i;
     if (!o) return 2;
+    { int pt[1] = { OUIL_T_STR }; ouil_register_fn(o, "Upper", 1, pt, 1, fn_upper, NULL); }
     if (argc > 1 && strcmp(argv[1], "--chunks") == 0) {
         unsigned char hdr[4];
         while (fread(hdr, 1, 4, stdin) == 4) {
